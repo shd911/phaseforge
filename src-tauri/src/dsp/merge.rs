@@ -55,16 +55,25 @@ pub fn merge_nf_ff(
 ) -> Result<MergeResult, AppError> {
     // Validate: both must have phase data
     let nf_phase = nf.phase.as_ref().ok_or_else(|| AppError::Dsp {
-        message: "Near-field measurement must have phase data".into(),
+        message: crate::i18n::l(
+            "Замер ближнего поля (NF) должен содержать данные фазы",
+            "Near-field measurement must have phase data",
+        ).into(),
     })?;
     let ff_phase = ff.phase.as_ref().ok_or_else(|| AppError::Dsp {
-        message: "Far-field measurement must have phase data".into(),
+        message: crate::i18n::l(
+            "Замер дальнего поля (FF) должен содержать данные фазы",
+            "Far-field measurement must have phase data",
+        ).into(),
     })?;
 
     // Validate: non-empty
     if nf.freq.is_empty() || ff.freq.is_empty() {
         return Err(AppError::Dsp {
-            message: "Measurements must not be empty".into(),
+            message: crate::i18n::l(
+                "Замеры не должны быть пустыми",
+                "Measurements must not be empty",
+            ).into(),
         });
     }
 
@@ -76,7 +85,8 @@ pub fn merge_nf_ff(
     let f_max = nf_last.min(ff_last);
     if f_min >= f_max {
         return Err(AppError::Dsp {
-            message: format!(
+            message: crate::tr!(
+                "Диапазоны частот NF ({:.0}–{:.0} Гц) и FF ({:.0}–{:.0} Гц) не пересекаются",
                 "No frequency overlap between NF ({:.0}–{:.0} Hz) and FF ({:.0}–{:.0} Hz)",
                 nf.freq[0], nf_last, ff.freq[0], ff_last
             ),

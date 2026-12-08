@@ -98,8 +98,12 @@ const N_MIN: usize = 1 << 15;
 const N_MAX: usize = 1 << 22;
 
 pub fn section_ring(cfg: &FilterConfig, is_low_pass: bool, sample_rate: f64) -> Result<SectionRing, String> {
-    if !(cfg.freq_hz > 0.0) || !(sample_rate > 0.0) { return Err("section_ring: bad frequency or sample rate".into()); }
-    let mut n = N_MIN.max((sample_rate * 0.5).ceil() as usize).next_power_of_two();
+    if !(cfg.freq_hz.is_finite() && (1.0..=200_000.0).contains(&cfg.freq_hz))
+        || !(sample_rate.is_finite() && (8_000.0..=768_000.0).contains(&sample_rate))
+    {
+        return Err("section_ring: bad frequency or sample rate".into());
+    }
+    let mut n = N_MIN.max((sample_rate * 0.5).ceil() as usize).next_power_of_two().min(N_MAX);
     loop {
         let mut h = impulse(cfg, is_low_pass, sample_rate, n)?;
         if !is_low_pass { h[n / 2] -= 1.0; }

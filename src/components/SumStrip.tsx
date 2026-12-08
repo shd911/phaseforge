@@ -13,7 +13,7 @@ import { computeAutoAlign } from "../lib/auto-align";
 import { attachFieldWheel } from "../lib/wheel-step";
 import { clampNum } from "../lib/slope";
 import { L, plural } from "../lib/i18n";
-import { BandFilterBlock } from "./ControlPanel";
+import { BandFilterBlock, NestedCrossoversToggle } from "./ControlPanel";
 
 /** b141.146: the Σ view's editing surface — under the plot, left to right in
  *  frequency order: a column per band (curve visibility, level, polarity,
@@ -34,7 +34,7 @@ export interface SumLegendCell {
 }
 
 export interface SumStripProps {
-  /** Curve visibility is offered on the SPL and IR/Step tabs only. */
+  /** Curve visibility is offered on SPL, IR/Step, and GD tabs. */
   visEnabled: () => boolean;
   /** IR/Step tab: a cell holds two curves (impulse, step). */
   pairMode: () => boolean;
@@ -43,6 +43,8 @@ export interface SumStripProps {
   toggleCell: (entry: SumLegendCell) => void;
   toggleColumn: (col: string) => void;
   toggleCategory: (cat: SumCat) => void;
+  /** Optional indicator of whether a band column currently has visible curves / participates in Σ. */
+  bandIncluded?: (bandName: string) => boolean;
   /** Seconds each band's WAV starts early (tail did not fit half the file). */
   convDelays: () => Record<string, number>;
   /** Client X of each linked crossover's point on the plot, by the id of the
@@ -236,7 +238,9 @@ export default function SumStrip(props: SumStripProps) {
       <div class="ss-row" ref={rowRef}>
         {/* Row names — a click on a curve name toggles it for every band */}
         <div class="ss-col ss-labels">
-          <div class="ss-cell ss-head" />
+          <div class="ss-cell ss-head">
+            <NestedCrossoversToggle compact={true} />
+          </div>
           <For each={SUM_CATS}>
             {(cat) => (
               <button class="ss-cell ss-label ss-label-btn" title={catTitle(cat)} disabled={!props.visEnabled()}
@@ -258,7 +262,7 @@ export default function SumStrip(props: SumStripProps) {
           <div class="ss-cell" />
           <div class="ss-cell" />
           <div class="ss-cell">
-            <button class="auto-align-btn" disabled={!alignReady() || autoAligning()} aria-busy={autoAligning()}
+            <button class="tb-btn tb-btn-xs auto-align-btn" disabled={!alignReady() || autoAligning()} aria-busy={autoAligning()}
               title={alignReady()
                 ? L("Автоматически подобрать задержки полос", "Auto-fit band delays")
                 : L("Нужна PEQ-оптимизация всех полос кроссовера", "All crossover bands need PEQ optimization")}
@@ -288,9 +292,12 @@ export default function SumStrip(props: SumStripProps) {
                     <span class="ss-dot" style={{ background: band.color }} />
                     <span class="ss-band-text">{band.name}</span>
                   </button>
-                  <button class="ss-eye" disabled={!props.visEnabled()}
-                    title={L(`Показать/скрыть все кривые полосы ${band.name}`, `Show/hide every curve of ${band.name}`)}
-                    aria-label={L(`Показать/скрыть все кривые полосы ${band.name}`, `Show/hide every curve of ${band.name}`)}
+                  <button class="ss-eye"
+                    classList={{ "ss-eye-off": props.bandIncluded ? !props.bandIncluded(band.name) : false }}
+                    disabled={!props.visEnabled()}
+                    aria-pressed={props.bandIncluded ? props.bandIncluded(band.name) : undefined}
+                    title={L(`Показать/скрыть кривые полосы ${band.name}`, `Show/hide curves of ${band.name}`)}
+                    aria-label={L(`Показать/скрыть кривые полосы ${band.name}`, `Show/hide curves of ${band.name}`)}
                     onClick={() => props.toggleColumn(band.name)}>◉</button>
                 </div>
                 <For each={SUM_CATS}>{(cat) => <VisCell col={band.name} cat={cat} />}</For>
@@ -313,7 +320,7 @@ export default function SumStrip(props: SumStripProps) {
                     style={{ visibility: (props.convDelays()[band.id] ?? 0) >= 5e-6 ? "visible" : "hidden" }}
                     title={L("Добавьте к задержке в конвольвере: хвост фильтра этой полосы не уместился " +
                       "в половину файла, и его WAV начинается раньше остальных на это время. " +
-                      `В конвольвер: ${(((band.alignmentDelay ?? 0) + (props.convDelays()[band.id] ?? 0)) * 1000).toFixed(2)} ms.`,
+                      `В конвольвер: ${(((band.alignmentDelay ?? 0) + (props.convDelays()[band.id] ?? 0)) * 1000).toFixed(2)} мс.`,
                       "Add to the convolver delay: this band's filter tail did not fit " +
                       "in half the file, so its WAV starts this much earlier than the others. " +
                       `Convolver: ${(((band.alignmentDelay ?? 0) + (props.convDelays()[band.id] ?? 0)) * 1000).toFixed(2)} ms.`)}
@@ -335,7 +342,7 @@ export default function SumStrip(props: SumStripProps) {
                 }>
                   <div class="ss-xo" data-xo-band={band.id} classList={{ "ss-xo-hot": props.hotXo() === band.id }}
                     onMouseEnter={() => props.onHoverXo(band.id)} onMouseLeave={() => props.onHoverXo(null)}>
-                    <BandFilterBlock bandId={band.id} side="lp" title={L("Раздел", "Crossover")} />
+                    <BandFilterBlock bandId={band.id} side="lp" title={L("Раздел", "Crossover")} mergedNextBandId={bands()[i() + 1]?.id} />
                   </div>
                 </Show>
               </Show>

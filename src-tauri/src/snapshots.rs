@@ -36,12 +36,8 @@ fn validate_dir(project_dir: &str) -> Result<PathBuf, String> {
     if project_dir.is_empty() {
         return Err("project_dir is empty".into());
     }
+    crate::project::validate_write_target(project_dir)?;
     let p = PathBuf::from(project_dir);
-    for c in p.components() {
-        if matches!(c, std::path::Component::ParentDir) {
-            return Err("project_dir must not contain '..'".into());
-        }
-    }
     if !p.is_dir() {
         return Err(format!("project_dir does not exist: {}", p.display()));
     }
@@ -208,21 +204,32 @@ fn finish_snapshot(
     Ok(entry)
 }
 
-/// Resolve a measurement reference the way `restoreState` does: as given (an
-/// absolute path; a relative one reads from the process CWD), then
-/// project-relative, then `inbox/<basename>`, then `<basename>`.
+/// Resolve a measurement reference contained inside `project_dir` (project-relative,
+/// `inbox/<basename>`, `<basename>`, or an absolute path whose canonical target
+/// resides inside `project_dir`). Rejects symlinks, UNC paths, and files outside
+/// `project_dir` so an untrusted `.pfproj` cannot exfiltrate external files into
+/// `snapshots/<id>/`.
 fn resolve_measurement_source(project_dir: &Path, reference: &str) -> Option<PathBuf> {
-    if reference.is_empty() || reference.contains("..") {
+    if reference.is_empty() || reference.contains("..") || reference.starts_with("\\\\") || reference.contains('\0') {
         return None;
     }
+    let canon_proj = std::fs::canonicalize(project_dir).ok()?;
     let base = Path::new(reference).file_name()?.to_string_lossy().into_owned();
-    let candidates = [
-        PathBuf::from(reference),
-        project_dir.join(reference),
-        project_dir.join("inbox").join(&base),
-        project_dir.join(&base),
-    ];
-    candidates.into_iter().find(|p| p.is_file())
+    let mut candidates = Vec::with_capacity(4);
+    if Path::new(reference).is_absolute() {
+        candidates.push(PathBuf::from(reference));
+    } else {
+        candidates.push(project_dir.join(reference));
+    }
+    candidates.push(project_dir.join("inbox").join(&base));
+    candidates.push(project_dir.join(&base));
+    candidates.into_iter().find(|p| {
+        let Ok(meta) = std::fs::symlink_metadata(p) else { return false; };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return false;
+        }
+        std::fs::canonicalize(p).is_ok_and(|cp| cp.starts_with(&canon_proj))
+    })
 }
 
 /// Copy every measurement / merge-source file the snapshot references into
@@ -310,12 +317,22 @@ pub async fn load_snapshot(project_dir: String, id: String) -> Result<ProjectFil
 pub async fn delete_snapshot(project_dir: String, id: String) -> Result<(), String> {
     let dir = validate_dir(&project_dir)?;
     validate_id(&id)?;
-    let snap_path = snapshots_dir(&dir).join(format!("{id}.pfproj"));
+    let s_dir = snapshots_dir(&dir);
+    if std::fs::symlink_metadata(&s_dir).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err("snapshots directory must not be a symlink".into());
+    }
+    let snap_path = s_dir.join(format!("{id}.pfproj"));
     if snap_path.exists() {
+        if std::fs::symlink_metadata(&snap_path).is_ok_and(|m| m.file_type().is_symlink()) {
+            return Err("snapshot file must not be a symlink".into());
+        }
         std::fs::remove_file(&snap_path).map_err(|e| format!("delete snapshot: {e}"))?;
     }
-    let files_dir = snapshots_dir(&dir).join(&id);
+    let files_dir = s_dir.join(&id);
     if files_dir.is_dir() {
+        if std::fs::symlink_metadata(&files_dir).is_ok_and(|m| m.file_type().is_symlink()) {
+            return Err("snapshot files directory must not be a symlink".into());
+        }
         std::fs::remove_dir_all(&files_dir).map_err(|e| format!("delete snapshot files: {e}"))?;
     }
     // Update index, surfacing corruption so the UI can offer Rebuild.

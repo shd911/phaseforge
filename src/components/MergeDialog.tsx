@@ -1,4 +1,4 @@
-import { createSignal, createEffect, on, Show } from "solid-js";
+import { createSignal, createEffect, on, onMount, Show } from "solid-js";
 import { open } from "@tauri-apps/plugin-dialog";
 import { invoke } from "@tauri-apps/api/core";
 import type { Measurement, MergeConfig, MergeResult, BaffleConfig } from "../lib/types";
@@ -10,35 +10,47 @@ import Modal from "./Modal";
 import { L } from "../lib/i18n";
 
 interface MergeDialogProps {
+  initialSource?: MergeSource | null;
   onClose: () => void;
   onMerge: (measurement: Measurement, source: MergeSource) => void;
 }
 
 const BLEND_OPTIONS = [0.5, 1.0, 2.0, 3.0];
 
+function baseFileLabel(filePath: string): string {
+  return filePath.split(/[/\\]/).pop()?.replace(/\.(txt|frd)$/i, "") ?? filePath;
+}
+
 export default function MergeDialog(props: MergeDialogProps) {
-  const [nfPath, setNfPath] = createSignal<string | null>(null);
-  const [ffPath, setFfPath] = createSignal<string | null>(null);
-  const [nfName, setNfName] = createSignal("");
-  const [ffName, setFfName] = createSignal("");
-  const [spliceFreq, setSpliceFreq] = createSignal(300);
-  const [blendOctaves, setBlendOctaves] = createSignal(1.0);
+  const init = props.initialSource ?? null;
+  const [nfPath, setNfPath] = createSignal<string | null>(init?.nfPath ?? null);
+  const [ffPath, setFfPath] = createSignal<string | null>(init?.ffPath ?? null);
+  const [nfName, setNfName] = createSignal(init?.nfPath ? baseFileLabel(init.nfPath) : "");
+  const [ffName, setFfName] = createSignal(init?.ffPath ? baseFileLabel(init.ffPath) : "");
+  const [spliceFreq, setSpliceFreq] = createSignal(init?.config.splice_freq ?? 300);
+  const [blendOctaves, setBlendOctaves] = createSignal(init?.config.blend_octaves ?? 1.0);
   const [autoOffset, setAutoOffset] = createSignal<number | null>(null);
-  const [manualOffset, setManualOffset] = createSignal<number | null>(null);
-  const [useManualOffset, setUseManualOffset] = createSignal(false);
+  const [manualOffset, setManualOffset] = createSignal<number | null>(init?.config.level_offset_db ?? null);
+  const [useManualOffset, setUseManualOffset] = createSignal(init?.config.level_offset_db != null);
   const shownManualOffset = () => manualOffset() ?? autoOffset() ?? 0;
   const [merging, setMerging] = createSignal(false);
   const [error, setError] = createSignal<string | null>(null);
 
   // Baffle step
-  const [baffleEnabled, setBaffleEnabled] = createSignal(false);
-  const [baffleConfig, setBaffleConfig] = createSignal<BaffleConfig>({
+  const [baffleEnabled, setBaffleEnabled] = createSignal(init?.config.baffle != null);
+  const [baffleConfig, setBaffleConfig] = createSignal<BaffleConfig>(init?.config.baffle ?? {
     baffle_width_m: 0.25,
     baffle_height_m: 0.35,
     driver_offset_x_m: 0.25 / 2,
     driver_offset_y_m: 0.12,
   });
   const [showBaffleDialog, setShowBaffleDialog] = createSignal(false);
+
+  onMount(() => {
+    const nf = nfPath();
+    const ff = ffPath();
+    if (nf && ff) void tryAutoCompute(nf, ff);
+  });
 
   async function selectFile(which: "nf" | "ff") {
     try {
@@ -48,11 +60,7 @@ export default function MergeDialog(props: MergeDialogProps) {
       });
       if (!selected) return;
       const filePath = Array.isArray(selected) ? selected[0] : selected;
-      const name =
-        filePath
-          .split(/[/\\]/)
-          .pop()
-          ?.replace(/\.(txt|frd)$/i, "") ?? filePath;
+      const name = baseFileLabel(filePath);
 
       if (which === "nf") {
         setNfPath(filePath);

@@ -24,7 +24,7 @@ pub async fn export_target_txt(freq: Vec<f64>, magnitude: Vec<f64>, path: String
     for i in 0..freq.len() {
         out.push_str(&format!("{:.3}\t{:.3}\n", freq[i], magnitude[i]));
     }
-    std::fs::write(&p, &out).map_err(|e| format!("Write error: {e}"))?;
+    crate::project::write_atomic(&p, out.as_bytes()).map_err(|e| format!("Write error: {e}"))?;
     info!("export_target_txt: {} points → {}", freq.len(), path);
     Ok(())
 }

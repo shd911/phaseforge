@@ -11,7 +11,6 @@ import {
   isSum,
 } from "../stores/bands";
 import { peqStale } from "../stores/peq-optimize";
-import { projectName } from "../lib/project-io";
 import { L } from "../lib/i18n";
 
 export default function BandTabs() {
@@ -113,7 +112,7 @@ export default function BandTabs() {
         aria-selected={isSum()}
         onClick={setActiveBandSum}
         title={L("Сумма всех полос", "Sum of all bands")}
-      >{projectName() ?? L("Сумма", "Sum")}</button>
+      >Σ {L("Сумма", "Sum")}</button>
       <For each={appState.bands}>
         {(band, idx) => (
           <div
@@ -158,9 +157,12 @@ export default function BandTabs() {
             ) : (
               <>
                 <span class="band-tab-label">{band.name}</span>
-                <Show when={peqStale(band)}>
-                  <span class="band-tab-stale-dot" title={L("PEQ устарел", "PEQ is stale")}>●</span>
-                </Show>
+                <span
+                  class="band-tab-stale-dot"
+                  style={{ visibility: peqStale(band) ? "visible" : "hidden" }}
+                  aria-hidden={!peqStale(band)}
+                  title={peqStale(band) ? L("PEQ устарел", "PEQ is stale") : undefined}
+                >●</span>
               </>
             )}
             <Show when={appState.bands.length > 1}>

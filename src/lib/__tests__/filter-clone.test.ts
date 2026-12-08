@@ -23,7 +23,7 @@
  * function vs the reference here = regression.
  */
 import { describe, expect, it } from "vitest";
-import type { FilterConfig } from "../types";
+import { cloneFilterConfig, type FilterConfig } from "../types";
 
 // --- Cross-site re-implementations -----------------------------------------
 // Mirroring the 3 production copies verbatim — if any of them changes in
@@ -155,14 +155,16 @@ describe("FilterConfig field-coverage guard (b140.15.1)", () => {
 
 describe("FilterConfig clone — 3-site consistency (b140.10 phase-0)", () => {
   for (const { name, cfg } of FIXTURES) {
-    it(`${name}: bands.ts ≡ ControlPanel.tsx ≡ project-io.ts ≡ reference`, () => {
+    it(`${name}: bands.ts ≡ ControlPanel.tsx ≡ project-io.ts ≡ cloneFilterConfig ≡ reference`, () => {
       const a = siteBandsTs(cfg);
       const b = siteControlPanelTsx(cfg);
       const c = siteProjectIoTs(cfg);
+      const prod = cloneFilterConfig(cfg);
       const ref = cloneFilterConfigReference(cfg);
       expect(a).toEqual(ref);
       expect(b).toEqual(ref);
       expect(c).toEqual(ref);
+      expect(prod).toEqual(ref);
     });
 
     it(`${name}: returns a fresh object (not the same reference)`, () => {
@@ -218,6 +220,18 @@ describe("FilterConfig clone — 3-site consistency (b140.10 phase-0)", () => {
         shape: 1.0, linear_phase: false, q: null, subsonic_protect: true,
       };
       expect(siteBandsTs(cfg).subsonic_protect).toBe(true);
+      expect(cloneFilterConfig(cfg).subsonic_protect).toBe(true);
+    });
+    it("deep-clones nested sections without sharing references", () => {
+      const nestedChild: FilterConfig = {
+        filter_type: "LinkwitzRiley", order: 2, freq_hz: 400,
+        shape: null, linear_phase: true, q: null, subsonic_protect: null, complementary: false,
+      };
+      const parent: FilterConfig = { ...nestedChild, freq_hz: 95, nested: [nestedChild] };
+      const cloned = cloneFilterConfig(parent);
+      expect(cloned.nested).toHaveLength(1);
+      expect(cloned.nested![0]).toEqual(nestedChild);
+      expect(cloned.nested![0]).not.toBe(nestedChild);
     });
   });
 });

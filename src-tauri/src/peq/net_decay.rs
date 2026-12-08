@@ -130,6 +130,9 @@ fn decay_ms(fft: &mut FftEngine, h: &[Complex64], f: &[f64], fc: f64) -> [f64; 2
 pub fn net_decay(
     freq: &[f64], mag_db: &[f64], phase_deg: &[f64], peq: &[PeqBand], export_sr: f64,
 ) -> Result<Vec<Option<NetDecay>>, String> {
+    if !(export_sr.is_finite() && (8_000.0..=768_000.0).contains(&export_sr)) {
+        return Err("net_decay: sample rate out of range".into());
+    }
     let n = freq.len();
     if n < 2 || mag_db.len() != n || phase_deg.len() != n {
         return Err("net_decay: measurement arrays differ in length".into());

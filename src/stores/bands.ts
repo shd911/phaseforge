@@ -1,12 +1,10 @@
 import { createStore, reconcile } from "solid-js/store";
 import { createSignal, batch, untrack, createRoot, createEffect, createComputed, on, type Accessor } from "solid-js";
-import type { Measurement, TargetCurve, MergeConfig, PeqBand, FirResult, WindowType, ExclusionZone, AnalysisResult, PeqOptimizedTarget, FilterConfig } from "../lib/types";
+import type { Measurement, TargetCurve, ShelfConfig, MergeConfig, PeqBand, FirResult, WindowType, ExclusionZone, AnalysisResult, PeqOptimizedTarget, FilterConfig } from "../lib/types";
 import { MEASUREMENT_COLORS, cloneFilterConfig, withCrossoverOf, F_MIN_WORK, F_MAX_WORK } from "../lib/types";
 import { nestedCrossoverSections } from "../lib/nested-crossovers";
 import {
   pushHistory,
-  beginInteraction,
-  commitInteraction,
   registerHistoryHooks,
   historyBandIds,
   type HistoryEntry,
@@ -325,8 +323,8 @@ function bandIndex(id: string): number {
 export function resetAppState(newState: AppState) {
   // Deep clone filter configs to prevent shared references in SolidJS store
   for (const b of newState.bands) {
-    if (b.target.high_pass) b.target.high_pass = { ...b.target.high_pass };
-    if (b.target.low_pass) b.target.low_pass = { ...b.target.low_pass };
+    if (b.target.high_pass) b.target.high_pass = cloneFilterConfig(b.target.high_pass);
+    if (b.target.low_pass) b.target.low_pass = cloneFilterConfig(b.target.low_pass);
   }
   setState(reconcile(newState));
   clearAllFreqSnapshots();
@@ -423,6 +421,7 @@ export function removeBand(id: string) {
   });
   // Очищаем снэпшоты удалённой полосы
   setFreqSnapshots(id, []);
+  deletePlotSnapshotsForBand(id);
   assignDefaultTargets(state.bands as BandState[], prev);
   pruneParked();
   markDirty();
@@ -647,7 +646,7 @@ export function toggleBandLinked(bandId: string) {
       const nextHp = cloneFilterConfig(state.bands[nextIdx].target.high_pass!);
       const lpPlain = cloneFilterConfig(lp);
       setState("bands", nextIdx, "target", "high_pass", null);
-      setState("bands", nextIdx, "target", "high_pass", withCrossoverOf(nextHp, lpPlain));
+      setState("bands", nextIdx, "target", "high_pass", withCrossoverOf(nextHp, lpPlain, { targetIsHp: true }));
     }
   }
   markDirty();
@@ -685,6 +684,40 @@ export function setBandTilt(bandId: string, dbPerOctave: number) {
   if (idx < 0) return;
   pushHistory("Target tilt");
   setState("bands", idx, "target", "tilt_db_per_octave", dbPerOctave);
+  markDirty();
+}
+
+export function setBandLowShelf(bandId: string, shelf: ShelfConfig | null) {
+  const idx = bandIndex(bandId);
+  if (idx < 0) return;
+  pushHistory("Target low shelf");
+  const next = shelf ? { freq_hz: shelf.freq_hz, gain_db: shelf.gain_db, q: shelf.q } : null;
+  batch(() => {
+    if (next && state.bands[idx].target.low_shelf != null) {
+      setState("bands", idx, "target", "low_shelf", null);
+    }
+    setState("bands", idx, "target", "low_shelf", next);
+    if (next && !state.bands[idx].targetEnabled) {
+      setState("bands", idx, "targetEnabled", true);
+    }
+  });
+  markDirty();
+}
+
+export function setBandHighShelf(bandId: string, shelf: ShelfConfig | null) {
+  const idx = bandIndex(bandId);
+  if (idx < 0) return;
+  pushHistory("Target high shelf");
+  const next = shelf ? { freq_hz: shelf.freq_hz, gain_db: shelf.gain_db, q: shelf.q } : null;
+  batch(() => {
+    if (next && state.bands[idx].target.high_shelf != null) {
+      setState("bands", idx, "target", "high_shelf", null);
+    }
+    setState("bands", idx, "target", "high_shelf", next);
+    if (next && !state.bands[idx].targetEnabled) {
+      setState("bands", idx, "targetEnabled", true);
+    }
+  });
   markDirty();
 }
 
@@ -760,8 +793,9 @@ export function setBandLowPass(bandId: string, config: import("../lib/types").Fi
         _propagating = true;
         try {
           const plain = cloneFilterConfig(nextHp);
+          const synced = withCrossoverOf(plain, config, { targetIsHp: true });
           setState("bands", idx + 1, "target", "high_pass", null);
-          setState("bands", idx + 1, "target", "high_pass", withCrossoverOf(plain, config));
+          setState("bands", idx + 1, "target", "high_pass", synced);
         } finally { _propagating = false; }
       }
     }
@@ -976,11 +1010,8 @@ export function setAlignmentDelay(bandId: string, seconds: number) {
 }
 
 // ---------------------------------------------------------------------------
-// Active tab (shared between ControlPanel ↔ App.tsx bottom panel)
+// Active plot tab
 // ---------------------------------------------------------------------------
-
-export type ActiveTab = "measurements" | "target" | "peq" | "export";
-export const [activeTab, setActiveTab] = createSignal<ActiveTab>("measurements");
 
 export type PlotTab = "freq" | "ir" | "gd" | "export";
 export const [plotTab, setPlotTab] = createSignal<PlotTab>("freq");
@@ -1006,36 +1037,6 @@ export const [selectedPeqIdx, setSelectedPeqIdx] = createSignal<number | null>(n
 // active band (tab, delete, project load, undo) clears it.
 createRoot(() => createEffect(on(() => state.activeBandId, () => setSelectedPeqIdx(null), { defer: true })));
 export const [peqDragging, setPeqDragging] = createSignal(false);
-
-// ---------------------------------------------------------------------------
-// One-shot command: FrequencyPlot shows only these categories, then resets to null
-// ---------------------------------------------------------------------------
-
-export const [plotShowOnly, setPlotShowOnly] =
-  createSignal<("measurement" | "target" | "corrected" | "peq" | "snapshot" | "fir" | "corrfir")[] | null>(null);
-
-// ---------------------------------------------------------------------------
-// Shared X-scale (sync frequency axis between top FrequencyPlot and bottom PeqResponsePlot)
-// ---------------------------------------------------------------------------
-
-export interface XScale { min: number; max: number }
-const [_xScale, _setXScale] = createSignal<XScale>({ min: F_MIN_WORK, max: F_MAX_WORK });
-let _xScaleSuppressed = false; // prevent feedback loops
-
-export const sharedXScale = _xScale;
-
-/** Called by either plot when its X scale changes (zoom/pan). */
-export function setSharedXScale(s: XScale) {
-  if (_xScaleSuppressed) return;
-  _setXScale(s);
-}
-
-/** Run `fn` without triggering shared scale updates (used inside setScale handlers). */
-export function suppressXScaleSync(fn: () => void) {
-  _xScaleSuppressed = true;
-  fn();
-  _xScaleSuppressed = false;
-}
 
 // ---------------------------------------------------------------------------
 // Export FIR config signals (used by ExportTab + ExportPlot)
@@ -1087,9 +1088,12 @@ export const [preRingPeakSpl, setPreRingPeakSpl] = settingSignal(105);
 export interface FreqSnapshot {
   label: string;
   freq: number[];
-  mag: number[];
+  mag: (number | null)[];
   phase: (number | null)[];
   color: string;
+  /** True when `mag` was captured from already-normalized `dBr` chart data
+   *  so re-renders do not subtract `zoomCenter` a second time. */
+  alreadyNormalized?: boolean;
 }
 
 const [_freqSnapMap, _setFreqSnapMap] = createSignal<Map<string, FreqSnapshot[]>>(new Map());
@@ -1151,10 +1155,12 @@ export function clearPlotSnapshots(bandId: string, tab: string) {
   _setPlotSnapMap(m);
 }
 
-
-// Export plot Y-scale: persists across ExportPlot unmount/remount.
-// null = not yet set (use auto-range), {min,max} = user has zoomed/scrolled.
-export const [exportYScale, setExportYScale] = createSignal<{ min: number; max: number } | null>(null);
+function deletePlotSnapshotsForBand(bandId: string) {
+  if (!_plotSnapMap().has(bandId)) return;
+  const m = new Map(_plotSnapMap());
+  m.delete(bandId);
+  _setPlotSnapMap(m);
+}
 
 // ---------------------------------------------------------------------------
 // Dirty state: true when project has unsaved changes

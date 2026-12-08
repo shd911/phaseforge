@@ -7,6 +7,7 @@ vi.mock("@tauri-apps/plugin-dialog", () => ({ ask: vi.fn(async () => true), open
 
 import BandTabs from "../BandTabs";
 import { appState, addBand, removeBand, renameBand } from "../../stores/bands";
+import { setProjectName } from "../../lib/project-io";
 
 let dispose: (() => void) | undefined;
 const origRect = HTMLElement.prototype.getBoundingClientRect;
@@ -59,5 +60,15 @@ describe("BandTabs drag after a delete", () => {
     const btn = document.querySelector(".band-tab-close")!;
     expect(btn.tagName).toBe("BUTTON");
     expect(btn.parentElement!.closest("button")).toBeNull();
+  });
+
+  it("Sum tab always shows Σ label instead of duplicating projectName", () => {
+    setProjectName("5 полос");
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    dispose = render(() => <BandTabs />, host);
+    const sumBtn = document.querySelector(".band-tab-sum")!;
+    expect(sumBtn.textContent).toMatch(/^Σ\s+(Сумма|Sum)$/);
+    setProjectName(null);
   });
 });

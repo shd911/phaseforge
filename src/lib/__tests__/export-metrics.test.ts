@@ -152,3 +152,18 @@ describe.skipIf(!haveFixture)("analyzePreRing on a real band across tap counts",
     for (let i = 1; i < floors.length; i++) expect(floors[i]).toBeLessThan(floors[i - 1]);
   });
 });
+
+import { localizePhaseLabel } from "../export-metrics";
+import { setLang } from "../i18n";
+
+describe("localizePhaseLabel (a6)", () => {
+  it("translates canonical phase labels to Russian and preserves English in EN mode", () => {
+    setLang("ru");
+    expect(localizePhaseLabel("Linear-Phase")).toBe("Линейная фаза");
+    expect(localizePhaseLabel("Min-Phase")).toBe("Мин. фаза");
+    expect(localizePhaseLabel("Mixed-Phase + Subsonic")).toBe("Смешанная фаза + инфразвук");
+    setLang("en");
+    expect(localizePhaseLabel("Mixed-Phase + Subsonic")).toBe("Mixed-Phase + Subsonic");
+    setLang("ru");
+  });
+});

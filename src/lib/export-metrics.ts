@@ -26,6 +26,7 @@
 import type { BandState } from "../stores/bands";
 import { F_MIN_WORK, type FilterConfig } from "./types";
 import { orderToSlope } from "./slope";
+import { L } from "./i18n";
 
 export const PRE_RING_DB = -60;
 export const FLOOR_MARGIN_DB = 6;
@@ -138,4 +139,15 @@ export function exportPhaseLabel(
     : lin === 0 ? "Min-Phase"
     : "Mixed-Phase";
   return hasSubsonic ? `${base} + Subsonic` : base;
+}
+
+/** UI display translation for canonical phase mode strings ("Linear-Phase", etc.). */
+export function localizePhaseLabel(lbl: string): string {
+  const hasSub = lbl.endsWith(" + Subsonic");
+  const core = hasSub ? lbl.slice(0, -" + Subsonic".length) : lbl;
+  const translated = core === "Linear-Phase" ? L("Линейная фаза", "Linear-Phase")
+    : core === "Min-Phase" ? L("Мин. фаза", "Min-Phase")
+    : core === "Mixed-Phase" ? L("Смешанная фаза", "Mixed-Phase")
+    : core;
+  return hasSub ? `${translated}${L(" + инфразвук", " + Subsonic")}` : translated;
 }

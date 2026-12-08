@@ -45,6 +45,49 @@ export function gaussianFilterMagDb(freq: number[], f: FilterConfig, isLowPass: 
   return isLowPass ? gaussianLpMagDb(freq, fc, m) : gaussianHpMagDb(freq, fc, m);
 }
 
+/** Magnitude (dB) of a single nested crossover section (Linkwitz-Riley or
+ *  Gaussian, matching Rust `target::filter_lp_response` / `filter_hp_response`). */
+export function nestedSectionMagDb(freq: number[], cfg: FilterConfig, isLowPass: boolean): number[] {
+  if (cfg.filter_type === "Gaussian") {
+    return gaussianFilterMagDb(freq, cfg, isLowPass);
+  }
+  const fc = cfg.freq_hz;
+  const exp = 2 * Math.max(1, cfg.order);
+  return freq.map((f) => {
+    if (f <= 0 || fc <= 0) return isLowPass ? 0 : -400;
+    const ratio = isLowPass ? f / fc : fc / f;
+    const lin = 1 / (1 + Math.pow(ratio, exp));
+    return lin > 1e-20 ? 20 * Math.log10(lin) : -400;
+  });
+}
+
+/** Combined magnitude response (dB, anchored at `referenceLevelDb`) of all
+ *  active nested crossover sections on a band's linear-phase HP/LP. Returns
+ *  `null` when the band carries no active nested sections. */
+export function bandNestedOverlayMagDb(
+  freq: number[],
+  highPass: FilterConfig | null | undefined,
+  lowPass: FilterConfig | null | undefined,
+  referenceLevelDb = 0,
+): { mag: number[]; summary: string } | null {
+  const hpNested = highPass?.linear_phase && highPass.nested?.length ? highPass.nested : [];
+  const lpNested = lowPass?.linear_phase && lowPass.nested?.length ? lowPass.nested : [];
+  if (hpNested.length === 0 && lpNested.length === 0) return null;
+  const out = new Array<number>(freq.length).fill(referenceLevelDb);
+  const parts: string[] = [];
+  for (const n of hpNested) {
+    const m = nestedSectionMagDb(freq, n, false);
+    for (let i = 0; i < freq.length; i++) out[i] += m[i];
+    parts.push(`HP ${Math.round(n.freq_hz)}`);
+  }
+  for (const n of lpNested) {
+    const m = nestedSectionMagDb(freq, n, true);
+    for (let i = 0; i < freq.length; i++) out[i] += m[i];
+    parts.push(`LP ${Math.round(n.freq_hz)}`);
+  }
+  return { mag: out, summary: parts.join(" + ") };
+}
+
 /** Butterworth 8th-order HP magnitude (dB) for the b138 subsonic filter.
  *  Mirrors Rust target::apply_filter exactly: ratio=(fc/f)^16, |H|=sqrt(1/(1+ratio)). */
 export function subsonicMagDb(freq: number[], cutoffHz: number): number[] {
@@ -73,7 +116,7 @@ export const SUM_TARGET_COLOR = "#FFD700";
 export const SUM_TARGET_PHASE_COLOR = "#B8960A";
 export const SUM_CORRECTED_COLOR = "#FFFFFF";    // white — VituixCAD convention: sum = white
 export const SUM_MEAS_COLOR = "#FFFFFF";          // white
-export const FREQ_SNAP_COLORS = ["#808080", "#A855F7", "#EC4899", "#14B8A6"];
+export const FREQ_SNAP_COLORS = ["#A78BFA", "#F472B6", "#22D3EE", "#FBBF24", "#34D399", "#FB923C"];
 
 // --- Curve type colors ---
 export const PEQ_COLOR = "#FF9F43";

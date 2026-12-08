@@ -10,9 +10,12 @@ import {
   isDirty,
   exportHybridPhase,
   setExportHybridPhase,
+  exportSampleRate,
+  exportTaps,
 } from "./stores/bands";
-import { handleOptimizePeq, handleOptimizeAll, computing } from "./stores/peq-optimize";
-import { L, plural, lang, setLang } from "./lib/i18n";
+import { handleOptimizeAll, computing } from "./stores/peq-optimize";
+import { L, lang, setLang } from "./lib/i18n";
+import { APP_VERSION } from "./lib/version";
 import {
   saveProject,
   saveProjectAs,
@@ -25,7 +28,7 @@ import {
   pathBaseName,
 } from "./lib/project-io";
 import { anyModalOpen } from "./lib/dialog-keys";
-import { undo, redo, canUndo, canRedo, lastUndoLabel, lastRedoLabel } from "./stores/history";
+import { undo, redo, canUndo, canRedo, lastUndoLabel, lastRedoLabel, localizeHistoryLabel } from "./stores/history";
 import { peqDragging } from "./stores/bands";
 import FileMenu from "./components/FileMenu";
 import FrequencyPlot from "./components/FrequencyPlot";
@@ -42,11 +45,48 @@ import { showToast } from "./lib/toast";
 import WelcomeDialog from "./components/WelcomeDialog";
 import FirSettingsDialog from "./components/FirSettingsDialog";
 import { openFirSettings } from "./components/FirSettingsDialog";
-// PeqSidebar removed — PEQ controls now in ControlPanel PEQ tab
-import { activeTab } from "./stores/bands";
+import ConvolverSummaryDialog, { openConvolverSummary } from "./components/ConvolverSummaryDialog";
+import MergeDialog from "./components/MergeDialog";
+import { showMergeDialog, setShowMergeDialog, handleMergeComplete } from "./lib/measurement-actions";
 
 
 function App() {
+  const PANEL_W_MIN = 290;
+  const PANEL_W_MAX = 480;
+  const readPanelWidth = (): number => {
+    try {
+      const raw = Number(localStorage.getItem("phaseforge.rightPanelWidth"));
+      if (Number.isFinite(raw) && raw >= PANEL_W_MIN && raw <= PANEL_W_MAX) return Math.round(raw);
+    } catch (_) { /* ignore */ }
+    return 332;
+  };
+  const [rightPanelWidth, setRightPanelWidth] = createSignal(readPanelWidth());
+  const [resizingPanel, setResizingPanel] = createSignal(false);
+
+  function startPanelResize(e: PointerEvent) {
+    e.preventDefault();
+    const startX = e.clientX;
+    const startW = rightPanelWidth();
+    setResizingPanel(true);
+    const onMove = (ev: PointerEvent) => {
+      const next = Math.max(PANEL_W_MIN, Math.min(PANEL_W_MAX, Math.round(startW + (startX - ev.clientX))));
+      if (next !== rightPanelWidth()) {
+        setRightPanelWidth(next);
+        window.dispatchEvent(new Event("resize"));
+      }
+    };
+    const onUp = () => {
+      setResizingPanel(false);
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onUp);
+      try { localStorage.setItem("phaseforge.rightPanelWidth", String(rightPanelWidth())); } catch (_) { /* ignore */ }
+      window.dispatchEvent(new Event("resize"));
+    };
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onUp);
+  }
   // Centralized global shortcuts (Cmd on macOS, Ctrl elsewhere). Suspended
   // when focus is in a text-editing surface or any modal dialog is open.
   const isEditableTarget = (t: EventTarget | null): boolean => {
@@ -114,7 +154,7 @@ function App() {
     const path = currentProjectPath();
     const dirty = isDirty();
     const name = pName ?? (path ? pathBaseName(path) : L("Без названия", "Untitled"));
-    document.title = `PhaseForge — ${name}${dirty ? " •" : ""}`;
+    document.title = `PhaseForge — ${name}${dirty ? " •" : ""} (${APP_VERSION})`;
   });
 
   // Plot split removed — all modes now in FrequencyPlot tabs
@@ -129,12 +169,20 @@ function App() {
     if (hasPeq) {
       const ok = await ask(
         L("Переключение режима переоптимизирует все полосы и перезапишет ручные правки PEQ. Продолжить?", "Switching the mode re-optimizes every band and overwrites manual PEQ edits. Continue?"),
-        { title: toHybrid ? L("Перейти в режим Hybrid", "Switch to Hybrid") : L("Перейти в режим Standard", "Switch to Standard"), kind: "warning" },
+        { title: toHybrid ? L("Перейти в гибридный режим FIR", "Switch to Hybrid FIR") : L("Перейти в обычный режим FIR", "Switch to Standard FIR"), kind: "warning" },
       );
       if (!ok) return;
     }
     setExportHybridPhase(toHybrid);
     handleOptimizeAll();
+  };
+
+  const firBadgeLabel = () => {
+    const khz = exportSampleRate() / 1000;
+    const srStr = `${Number.isInteger(khz) ? khz : khz.toFixed(1)} ${L("кГц", "kHz")}`;
+    const t = exportTaps();
+    const tStr = t >= 1024 ? `${t / 1024}K` : String(t);
+    return `FIR · ${srStr} · ${tStr}`;
   };
 
   // All plot modes now handled by FrequencyPlot tabs (freq/ir/step/gd/export)
@@ -152,43 +200,46 @@ function App() {
           onClick={() => undo()}
           disabled={!canUndo()}
           aria-label={L("Откатить", "Undo")}
-          title={canUndo() ? L(`Откатить: ${lastUndoLabel()}`, `Undo: ${lastUndoLabel()}`) : L("Откатить (нет действий)", "Undo (nothing to undo)")}
+          title={canUndo() ? L(`Откатить: ${localizeHistoryLabel(lastUndoLabel()!)}`, `Undo: ${lastUndoLabel()}`) : L("Откатить (нет действий)", "Undo (nothing to undo)")}
         >↶</button>
         <button
           class="tb-btn"
           onClick={() => redo()}
           disabled={!canRedo()}
           aria-label={L("Повторить", "Redo")}
-          title={canRedo() ? L(`Повторить: ${lastRedoLabel()}`, `Redo: ${lastRedoLabel()}`) : L("Повторить (нет действий)", "Redo (nothing to redo)")}
+          title={canRedo() ? L(`Повторить: ${localizeHistoryLabel(lastRedoLabel()!)}`, `Redo: ${lastRedoLabel()}`) : L("Повторить (нет действий)", "Redo (nothing to redo)")}
         >↷</button>
         <span class="top-project-name" title={currentProjectPath() ?? L("Без названия", "Untitled")}>
           {projectName() ?? (currentProjectPath()
             ? pathBaseName(currentProjectPath()!)
             : L("Без названия", "Untitled"))}
         </span>
-        <Show when={isDirty()}>
-          <span class="top-project-dirty">{L("(изменён)", "(modified)")}</span>
-        </Show>
+        <span
+          class="top-project-dirty-dot"
+          style={{ visibility: isDirty() ? "visible" : "hidden" }}
+          title={L("Есть несохранённые изменения", "Unsaved changes")}
+          aria-hidden={!isDirty()}
+        >•</span>
         <div class="top-sep" />
-        <div class="strategy-toggle">
+        <div class="strategy-toggle" role="group" aria-label={L("Фазовый режим FIR", "FIR phase strategy")}>
           <button
             class={`strategy-btn ${!exportHybridPhase() ? "active" : ""}`}
             onClick={() => switchStrategy(false)}
             disabled={computing()}
-            title={L("Стандартная коррекция (мин./лин. фаза). Переключение переоптимизирует все полосы.", "Standard correction (min/lin phase). Switching re-optimizes every band.")}
-          >Standard</button>
+            title={L("Обычный режим FIR: фаза цели и PEQ считаются вместе (мин-фаза или лин-фаза секций). Переключение переоптимизирует все полосы.", "Standard FIR mode: target and PEQ phase are evaluated together (section min/lin phase). Switching re-optimizes every band.")}
+          >{L("Обычный", "Standard")}</button>
           <button
             class={`strategy-btn ${exportHybridPhase() ? "active" : ""}`}
             onClick={() => switchStrategy(true)}
             disabled={computing()}
-            title={L("Гибридная фаза экспорта. Переключение переоптимизирует все полосы.", "Hybrid export phase. Switching re-optimizes every band.")}
-          >Hybrid</button>
+            title={L("Гибридный режим FIR: линейно-фазовые разделы + минимально-фазовый PEQ (меньше предзвона от коррекции). Переключение переоптимизирует все полосы.", "Hybrid FIR mode: linear-phase crossovers + minimum-phase PEQ (less correction pre-ringing). Switching re-optimizes every band.")}
+          >{L("Гибрид", "Hybrid")}</button>
         </div>
         <button
-          class="tb-btn"
+          class="tb-btn top-fir-btn"
           onClick={openFirSettings}
-          title={L("Настройки оптимизации и FIR", "Optimization and FIR settings")}
-        >{L("Настройки", "Settings")}</button>
+          title={L("Настройки FIR и контроля (частота дискретизации, длина фильтра, окно, WLS, пик SPL)", "FIR and monitoring settings (sample rate, taps, window, WLS, peak SPL)")}
+        >{firBadgeLabel()}</button>
         <button
           class="tb-btn primary"
           onClick={handleOptimizeAll}
@@ -203,6 +254,11 @@ function App() {
             <span classList={{ "btn-label-off": !computing() }}>{L("Оптимизация…", "Optimizing…")}</span>
           </span>
         </button>
+        <button
+          class="tb-btn"
+          onClick={openConvolverSummary}
+          title={L("Сводная таблица уровней и задержек для конвольвера + пакетный экспорт всех WAV", "Convolver gain & delay summary table + batch WAV export for all bands")}
+        >{L("Экспорт всех…", "Export all…")}</button>
         <div class="top-sep" />
         <div class="lang-toggle" role="group" aria-label={L("Язык интерфейса", "Interface language")}>
           <button class={`lang-btn ${lang() === "ru" ? "active" : ""}`} aria-pressed={lang() === "ru"}
@@ -231,17 +287,16 @@ function App() {
         {/* Right panel: Target + PEQ of the active band. b141.146: none in the
             Σ view — its editing surface is the strip under the plot. */}
         <Show when={!isSum()}>
-          <div class="right-panel">
+          <div
+            class={`right-panel-resizer ${resizingPanel() ? "active" : ""}`}
+            onPointerDown={startPanelResize}
+            title={L("Потяните, чтобы изменить ширину панели", "Drag to resize panel")}
+          />
+          <div class="right-panel" style={{ width: `${rightPanelWidth()}px` }}>
             <ControlPanel rightPanel={true} />
           </div>
         </Show>
       </div>
-
-      {/* Status bar */}
-      <footer class="status-bar">
-        {appState.bands.length} {plural(appState.bands.length, ["полоса", "полосы", "полос"], ["band", "bands"])}
-        {isSum() ? L(" — режим Сумма", " — Sum view") : ""}
-      </footer>
 
       {/* Modal dialogs */}
       <WelcomeDialog />
@@ -249,6 +304,17 @@ function App() {
       <UnsavedChangesDialog />
       <VersionsDialog />
       <MeasurementAnalysisDialog />
+      <Show when={showMergeDialog()}>
+        <MergeDialog
+          initialSource={activeBand()?.settings?.mergeSource ?? null}
+          onClose={() => setShowMergeDialog(false)}
+          onMerge={(measurement, source) => {
+            void handleMergeComplete(measurement, source);
+            setShowMergeDialog(false);
+          }}
+        />
+      </Show>
+      <ConvolverSummaryDialog />
       <StalePeqExportDialog />
       <HighQWarningPopup />
       <FirSettingsDialog />

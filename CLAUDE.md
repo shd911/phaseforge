@@ -1,6 +1,7 @@
 # PhaseForge — Project Rules
 
-> **Last reviewed:** 2026-10-23 (b141.101–105: full audit, 113 findings fixed, docs/audit-2026-10-23.md).
+> **Last reviewed:** 2026-12-08 (b142: UI reorganization, batch WAV export & convolver summary, Σ HF phase reference t₀, protective/nested overlays on Σ, WYSIWYG band snapshots, cached section-ring IPC, 7-vector security/perf/i18n audit).
+> Before that 2026-10-23 (b141.101–105: full audit, 113 findings fixed, docs/audit-2026-10-23.md).
 > Before that 2026-10-01 (b141.46–58: functional audit, docs/audit-2026-10-01.md).
 > Before that 2026-09-16 (b141.35–36: export sets to 384 kHz / 1024K taps,
 > Win dropdown disabled on the analytical route). Before that 2026-09-05 (audit b141.26–31: min-phase at true Nyquist, cache snapshot keys, taps/project validation, dead-code −545 LOC; open items in docs/audit-2026-09-05.md).
@@ -600,6 +601,16 @@ git diff --stat
   point puts the caret in its card's frequency field; a dragged point writes
   the store's own section with a new frequency (never rebuild a FilterConfig
   from picked fields — the drag used to drop «1 − H»).
+  b142: merged crossover cards pass `mergedNextBandId` to `BandFilterBlock` so
+  the linked right-hand band's Gaussian subsonic protection checkbox and nested
+  HP sections are editable/visible directly on Σ; Σ SPL also offers display-only
+  `Фаза t₀` (HF arrival reference delay so causal delays don't wrap HF phase)
+  and `Защитные` / `Вложенные` overlay checkboxes. Right panel is a resizable
+  3-section vertical layout (`Замер` / `Цель` with editable shelves / `PEQ`)
+  with fixed-height single-row `.cursor-readout` and `.band-curve-bar` (28 px)
+  and synchronous LRU-cached `useCachedIpc` for section ring / PEQ decay so
+  panels never jump post-render. Batch WAV export & convolver setup table live
+  in `ConvolverSummaryDialog.tsx` + `fir-export.ts`.
 - **Scroll-wheel adjustment goes through `lib/wheel-step.ts`** (b141.43):
   active only after the field is clicked (never preventDefault an inactive
   field — it freezes panel scrolling), steps from `wheelSteps` (macOS mouse

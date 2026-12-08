@@ -126,7 +126,19 @@ mod tests {
 /// Frontend → log file. `level`: "error" | "warn" | anything else = info.
 #[tauri::command]
 pub fn log_frontend(level: String, message: String) {
-    let msg: String = message.chars().take(4000).collect();
+    let msg: String = message
+        .chars()
+        .take(4000)
+        .map(|c| {
+            if c == '\n' || c == '\r' {
+                ' '
+            } else if c.is_control() && c != '\t' {
+                '\u{FFFD}'
+            } else {
+                c
+            }
+        })
+        .collect();
     match level.as_str() {
         "error" => error!(target: "ui", "{msg}"),
         "warn" => warn!(target: "ui", "{msg}"),

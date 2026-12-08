@@ -1,21 +1,19 @@
-import { createEffect, createSignal, onCleanup, onMount, For, Show, untrack } from "solid-js";
+import { createEffect, createSignal, onCleanup, onMount, For, Index, Show, untrack } from "solid-js";
 import { createStore } from "solid-js/store";
 import uPlot from "uplot";
 import "uplot/dist/uPlot.min.css";
 import { invoke } from "@tauri-apps/api/core";
-import type { Measurement, TargetResponse, PeqBand, WindowType } from "../lib/types";
-import { appState, activeBand, isSum, activeTab, plotTab, setPlotTab, sharedXScale, setSharedXScale, suppressXScaleSync, selectedPeqIdx, setSelectedPeqIdx, setBandLowPass, setBandCrossNormDb, plotShowOnly, setPlotShowOnly, addPeqBand, exportHybridPhase, freqSnapshots, setFreqSnapshots, peqDragging, setPeqDragging, updatePeqBand, commitPeqBand, bandsVersion, exportSampleRate, setExportSampleRate, exportTaps, setExportTaps, exportWindow, setExportWindow, toggleBandInverted, firIterations, firFreqWeighting, firNarrowbandLimit, firNbSmoothingOct, firNbMaxExcess, firMaxBoost, firNoiseFloor, exportMetrics, setExportMetrics, plotSnapshots, addPlotSnapshot, clearPlotSnapshots, setBandSmoothing, beginInteraction, commitInteraction, needAutoFit, setNeedAutoFit } from "../stores/bands";
-import type { SmoothingMode, BandState, FreqSnapshot } from "../stores/bands";
+import type { PeqBand, WindowType } from "../lib/types";
+import { appState, activeBand, isSum, plotTab, setPlotTab, selectedPeqIdx, setSelectedPeqIdx, setBandLowPass, addPeqBand, exportHybridPhase, freqSnapshots, setFreqSnapshots, peqDragging, setPeqDragging, updatePeqBand, commitPeqBand, bandsVersion, exportSampleRate, setExportSampleRate, exportTaps, setExportTaps, exportWindow, setExportWindow, firIterations, firFreqWeighting, firNarrowbandLimit, firNbSmoothingOct, firNbMaxExcess, firMaxBoost, firNoiseFloor, exportMetrics, setExportMetrics, plotSnapshots, addPlotSnapshot, clearPlotSnapshots, setBandSmoothing, beginInteraction, commitInteraction, needAutoFit, setNeedAutoFit } from "../stores/bands";
+import type { SmoothingMode, BandState } from "../stores/bands";
 import { computeFloorBounce } from "../lib/floor-bounce";
-import { handleImportMeasurement, handleMergeComplete, setShowMergeDialog, showMergeDialog } from "../lib/measurement-actions";
-import { setBandDelayInfo, markBandDelayRemoved, restoreBandDelay } from "../stores/bands";
-import MergeDialog from "./MergeDialog";
-import { exportBandWav, firExportRequest, convolverDelaySeconds } from "../lib/fir-export";
-import { showToast } from "../lib/toast";
-import { alignmentPhaseDeg, STANDARD_SAMPLE_RATES, STANDARD_TAPS, F_MIN_WORK, F_MAX_WORK, F_MAX_REF } from "../lib/types";
+import { exportBandWav, firExportRequest } from "../lib/fir-export";
+import { STANDARD_SAMPLE_RATES, STANDARD_TAPS, F_MIN_WORK, F_MAX_WORK, F_MAX_REF } from "../lib/types";
 import { preRingZoneMs } from "../lib/pre-ring";
 import { analyzePreRing, ringZone, exportPhaseLabel } from "../lib/export-metrics";
 import ExportMetricsBar from "./ExportMetricsBar";
+import { FirWindowOptions, openFirSettings } from "./FirSettingsDialog";
+import { openConvolverSummary } from "./ConvolverSummaryDialog";
 import { passbandRange } from "../lib/band-evaluator/extension";
 import { peqStale } from "../stores/peq-optimize";
 import { showStaleConfirmDialog } from "./StalePeqExportDialog";
@@ -23,25 +21,24 @@ import { highQIndices } from "../lib/peq-quality";
 
 import {
   SUM_TARGET_COLOR, SUM_TARGET_PHASE_COLOR, SUM_CORRECTED_COLOR, SUM_MEAS_COLOR,
-  FREQ_SNAP_COLORS, bandColorFamily, smoothingConfig, wrapPhase, fmtFreq, computeGroupDelay,
-  isGaussianMinPhase, gaussianFilterMagDb, unwrapDegrees,
+  FREQ_SNAP_COLORS, bandColorFamily, wrapPhase, fmtFreq, computeGroupDelay,
+  subsonicMagDb, bandNestedOverlayMagDb, unwrapDegrees,
   PEQ_COLOR, PEQ_HOVER_COLOR, PEQ_DRAG_COLOR, PEQ_BASE_COLOR,
-  FIR_COLOR, CORRECTED_COLOR, MEAS_DEFAULT_COLOR,
-  STATUS_GOOD, STATUS_WARN, STATUS_BAD,
-  DEFAULT_IR_COLORS, DEFAULT_GD_COLORS, DEFAULT_EXPORT_COLORS,
+  STATUS_BAD,
+  DEFAULT_GD_COLORS, DEFAULT_EXPORT_COLORS,
   irDataCacheKey,
   keptLogXRange, zoomSpanAllowed, ZOOM_MAX_SPAN_DB, ZOOM_MAX_SPAN_GD_MS,
   freqAxisTicks,
 } from "../lib/plot-helpers";
 import { hasActiveSubsonicProtect, cloneFilterConfig } from "../lib/types";
-import { evaluateBandFull, evaluateSum, reconstructTargetPhase } from "../lib/band-evaluator";
+import { evaluateBandFull, evaluateSum } from "../lib/band-evaluator";
 import { coherentSum, targetCarriesDelay } from "../lib/band-evaluator/sum";
-import { buildCommonGrid, buildFirGrid, interpOnGrid, interpPhaseOnGrid, irTime, resampleOnLogGrid, type ImpulseIpc } from "../lib/band-evaluator/grid";
+import { buildCommonGrid, interpOnGrid, interpPhaseOnGrid, resampleOnLogGrid } from "../lib/band-evaluator/grid";
 import { bandRequestKey } from "../lib/band-evaluator/cache";
 import SumStrip from "./SumStrip";
-import { L } from "../lib/i18n";
-import { polarityPhase, polarityAmplitude, phaseEnteringSum, sumGroupDelayMs, fitMagRange, fitExportMagRange, peqHandleDb, peqGainAfterDrag, pointInBox, type FitSeries } from "../lib/plot-display";
-import { newWheelAccumulator, wheelSteps } from "../lib/wheel-step";
+import { L, lang } from "../lib/i18n";
+import { polarityPhase, polarityAmplitude, phaseEnteringSum, sumGroupDelayMs, sumHfRefDelaySeconds, shiftPhaseByRefDelay, maskStopbandPhase, fitMagRange, fitExportMagRange, peqHandleDb, peqGainAfterDrag, pointInBox, captureFreqSnapshotsFromChart, type FitSeries } from "../lib/plot-display";
+import { attachFieldWheel, newWheelAccumulator, wheelSteps } from "../lib/wheel-step";
 
 
 // ---------------------------------------------------------------------------
@@ -246,38 +243,40 @@ export default function FrequencyPlot() {
   // shown under the Σ DELAY fields when it differs from them.
   const [convDelays, setConvDelays] = createSignal<Record<string, number>>({});
   let convGen = 0;
+  let convTimer: ReturnType<typeof setTimeout> | null = null;
+  onCleanup(() => { if (convTimer) clearTimeout(convTimer); });
   createEffect(() => {
     if (!isSum() || (plotTab() !== "freq" && plotTab() !== "ir") || peqDragging()) return;
-    // Read every input synchronously (signals after an await are not tracked).
+    // Read every DSP-relevant FIR input synchronously (alignmentDelay cancels out
+    // of the WAV shortfall, so editing DELAY never triggers a FIR re-evaluation).
     const taps = exportTaps(), sr = exportSampleRate();
-    // bandRequestKey reads every DSP-relevant field (target, enabled PEQ,
-    // smoothing, measurement, FIR settings) through the store proxy, so the
-    // effect re-runs on each of them — reading only the delay missed «Optimize
-    // all» until a tab switch re-ran it (b141.62).
     const reqs = appState.bands
       .filter((b) => b.targetEnabled)
       .map((b) => {
         const req = firExportRequest(b, { omitImpulse: true });
         bandRequestKey(req);
-        return { id: b.id, align: b.alignmentDelay ?? 0, req };
+        return { id: b.id, req };
       });
+    if (convTimer) clearTimeout(convTimer);
     const gen = ++convGen;
-    setTimeout(async () => {
+    convTimer = setTimeout(async () => {
+      convTimer = null;
       if (gen !== convGen) return;
       const out: Record<string, number> = {};
-      // b141.64: metadata-only FIRs (no impulse over IPC), all bands in
-      // parallel — async commands run on the multi-thread runtime.
+      const half = Math.floor(taps / 2);
       await Promise.all(reqs.map(async (r) => {
         try {
           const res = await evaluateBandFull(r.req);
-          // b141.74: keep only the WAV shortfall; the alignment part is read
-          // live at render, so typing a delay never shows a stale total.
-          if (res.fir) out[r.id] = convolverDelaySeconds(r.align, res.fir.wavDelaySamples, taps, sr) - r.align;
+          if (res.fir) out[r.id] = Math.max(0, half - res.fir.wavDelaySamples) / sr;
         } catch (e) {
           console.warn("[Σ convolver delay] FIR failed:", e);
         }
       }));
-      if (gen === convGen) setConvDelays(out);
+      if (gen !== convGen) return;
+      const prev = untrack(convDelays);
+      const ok = Object.keys(out).length === Object.keys(prev).length
+        && Object.keys(out).every((k) => prev[k] === out[k]);
+      if (!ok) setConvDelays(out);
     }, 400);
   });
   const [cursorSPL, setCursorSPL] = createSignal("—");
@@ -285,10 +284,8 @@ export default function FrequencyPlot() {
   // Per-curve values at cursor position: { label, color, value, unit }
   const [cursorValues, setCursorValues] = createSignal<{ label: string; color: string; value: string }[]>([]);
 
-  // Snapshot system: keep last curves for snapshot capture, per category
-  const lastCorrData: { freq: number[]; mag: number[]; phase: (number | null)[] } = { freq: [], mag: [], phase: [] };
-  const lastMeasData: { freq: number[]; mag: number[]; phase: (number | null)[] } = { freq: [], mag: [], phase: [] };
-  const lastTargetData: { freq: number[]; mag: number[]; phase: (number | null)[] } = { freq: [], mag: [], phase: [] };
+  // Snapshot system: IR/Step, GD, Export keep last curves per category;
+  // Freq (АЧХ) captures WYSIWYG curves directly from live chart.data (b142).
   // IR/Step snapshot data — per-category LINEAR (pre-dB), peak-aligned
   const lastIrData: { timeMs: number[]; impulse: number[]; step: number[] } = { timeMs: [], impulse: [], step: [] };
   const lastIrMeasData: { timeMs: number[]; impulse: number[]; step: number[] } = { timeMs: [], impulse: [], step: [] };
@@ -301,7 +298,6 @@ export default function FrequencyPlot() {
   // b141.104 (audit 4.5/4.22): the band the last*Data above belong to, per
   // tab. Null while a render for another band is still computing — SNAP
   // then takes nothing instead of the previous band's curves.
-  let lastFreqBandId: string | null = null;
   let lastIrBandId: string | null = null;
   let lastGdBandId: string | null = null;
   let lastExportBandId: string | null = null;
@@ -309,52 +305,23 @@ export default function FrequencyPlot() {
 
   function takeFreqSnapshot() {
     const band = activeBand();
-    if (!band || !chart || lastFreqBandId !== band.id) return;
-    // b141.104 (audit 4.14): visible categories from the legend's own
-    // categories. Classifying series labels by substring put «FIR dB»,
-    // «FIR °» and «PEQ dB» into «Meas» — a hidden measurement got captured.
-    // PEQ / FIR / CORR FIR curves have no snapshot slot.
-    let corrMagVis = false, corrPhVis = false;
-    let tgtMagVis = false, tgtPhVis = false;
-    let measMagVis = false, measPhVis = false;
-    for (const e of legendEntries) {
-      if (!e.visible) continue;
-      const isPhase = isPhaseEntry(e);
-      if (e.category === "corrected") { if (isPhase) corrPhVis = true; else corrMagVis = true; }
-      else if (e.category === "target") { if (isPhase) tgtPhVis = true; else tgtMagVis = true; }
-      else if (e.category === "measurement") { if (isPhase) measPhVis = true; else measMagVis = true; }
-    }
-    // Capture ALL visible categories (not just highest-priority)
-    const categories = [
-      { key: "Corr", magVis: corrMagVis, phVis: corrPhVis, data: lastCorrData },
-      { key: "Tgt", magVis: tgtMagVis, phVis: tgtPhVis, data: lastTargetData },
-      { key: "Meas", magVis: measMagVis, phVis: measPhVis, data: lastMeasData },
-    ];
-    const visCats = categories.filter(c => (c.magVis || c.phVis) && c.data.freq.length > 0);
-    if (visCats.length === 0) return;
-    const snaps = freqSnapshots(band.id);
-    // Count snap groups for color cycling
-    const snapNums = new Set(snaps.map(s => s.label.match(/Snap (\d+)/)?.[1]).filter(Boolean));
-    const groupIdx = snapNums.size;
-    const color = FREQ_SNAP_COLORS[groupIdx % FREQ_SNAP_COLORS.length];
-    const label = `Snap ${groupIdx + 1}`;
-    const needSuffix = visCats.length > 1;
-    const newSnaps = [...snaps];
-    for (const cat of visCats) {
-      newSnaps.push({
-        label: needSuffix ? `${label} ${cat.key}` : label,
-        freq: [...cat.data.freq],
-        mag: cat.magVis ? [...cat.data.mag] : [],
-        phase: cat.phVis ? [...cat.data.phase] : [],
-        color,
-      });
-    }
-    setFreqSnapshots(band.id, newSnaps);
+    if (!band || !chart || chartBandId !== band.id) return;
+    const next = captureFreqSnapshotsFromChart(
+      chart.data as readonly (ArrayLike<number | null | undefined> | undefined)[],
+      legendEntries,
+      freqSnapshots(band.id),
+      FREQ_SNAP_COLORS,
+    );
+    if (!next) return;
+    setFreqSnapshots(band.id, next);
   }
 
   function clearFreqSnapshots() {
     const band = activeBand();
     if (!band) return;
+    for (const k of [...bandVisMap.keys()]) {
+      if (/^Snap \d+/.test(k)) bandVisMap.delete(k);
+    }
     setFreqSnapshots(band.id, []);
   }
 
@@ -428,6 +395,10 @@ export default function FrequencyPlot() {
     const band = activeBand();
     if (!band) return;
     const tab = plotTab();
+    for (const k of [...bandVisMap.keys()]) {
+      if (/^Snap \d+/.test(k)) bandVisMap.delete(k);
+    }
+    if (tab === "export") expSnapVis.clear();
     if (tab === "freq") { clearFreqSnapshots(); return; }
     clearPlotSnapshots(band.id, tab);
     // Trigger re-render to remove snapshot curves from chart (preserve scales)
@@ -439,6 +410,26 @@ export default function FrequencyPlot() {
   // IR/Step tab options — matrix: [meas/target/corrected] × [ir/step]
   const [irDbMode, setIrDbMode] = createSignal(false);
   const [irShowMasking, setIrShowMasking] = createSignal(true);
+
+  // Σ SPL+Phase display reference time t₀ (a7): anchors HF phase by default so
+  // causal convolver delays / time-of-flight do not wrap phase across 2–20 kHz.
+  const [sumPhaseAutoRef, setSumPhaseAutoRef] = createSignal(true);
+  const [sumPhaseManualRefMs, setSumPhaseManualRefMs] = createSignal(0);
+  const [sumAutoRefDelayMs, setSumAutoRefDelayMs] = createSignal(0);
+  // Σ SPL overlay toggles for protective (subsonic) and nested crossover curves (a9).
+  const [sumShowSubsonic, setSumShowSubsonic] = createSignal(false);
+  const [sumShowNested, setSumShowNested] = createSignal(false);
+  function toggleSumOverlay(kind: "subsonic" | "nested") {
+    const next = kind === "subsonic" ? !sumShowSubsonic() : !sumShowNested();
+    if (kind === "subsonic") setSumShowSubsonic(next);
+    else setSumShowNested(next);
+    if (!chart) return;
+    for (let si = 1; si < chart.series.length; si++) {
+      if ((chart.series[si] as any)?._sumOverlay === kind) {
+        chart.setSeries(si, { show: next });
+      }
+    }
+  }
 
   // Force IR/Step re-render (incremented when the underlying DATA changes)
   const [irRenderTrigger, setIrRenderTrigger] = createSignal(0);
@@ -454,9 +445,6 @@ export default function FrequencyPlot() {
    *  still matches; anything else falls back to a full recompute. */
   let lastIrChart: { key: string; args: Parameters<typeof renderIrStepChart> } | null = null;
 
-  // IR/Step colors derived from band — updated on each render
-  const defaultIrColors = DEFAULT_IR_COLORS;
-  const [irColors, setIrColors] = createSignal(defaultIrColors);
   // GD colors and visibility
   const defaultGdColors = DEFAULT_GD_COLORS;
   const [gdColors, setGdColors] = createSignal(defaultGdColors);
@@ -501,6 +489,10 @@ export default function FrequencyPlot() {
   const [showExpFir, setShowExpFir] = createSignal(true);
   const [showExpModelPh, setShowExpModelPh] = createSignal(true);
   const [showExpFirPh, setShowExpFirPh] = createSignal(true);
+  const expSnapVis = new Map<string, boolean>();
+  const [expSnapGroups, setExpSnapGroups] = createSignal<{
+    num: string; color: string; magIdx: number | null; phIdx: number | null; magOn: boolean; phOn: boolean;
+  }[]>([]);
 
   // Persistent visibility — two maps for different modes:
   // SUM mode: by label (each band has its own curves like "Band 1 tgt", "Band 2 tgt")
@@ -830,14 +822,18 @@ export default function FrequencyPlot() {
     if (onFreq && chart) {
       chart.setSeries(entry.seriesIdx, { show: newVis });
     }
-    // On IR/Step/GD: save visibility state, trigger rebuild (setSeries breaks scales)
+    // On IR/Step/GD: save visibility state, trigger rebuild keeping Y scale steady (a9)
     if (pTab === "ir") {
       if (isSum()) sumVisMap.set(entry.label, newVis);
       else bandVisMap.set(catKey(entry), newVis);
-      irToggleRedrawAutoY();
+      irToggleRedraw();
       return;
     }
     if (pTab === "gd") {
+      if (entry.category === "measurement") setShowGdMeas(newVis);
+      else if (entry.category === "target") setShowGdTarget(newVis);
+      else if (entry.category === "corrected") setShowGdCorr(newVis);
+      else bandVisMap.set(catKey(entry), newVis);
       gdToggleRedraw();
       return;
     }
@@ -882,10 +878,30 @@ export default function FrequencyPlot() {
     }
   }
 
+  function isBandColumnActive(colName: string): boolean {
+    const pTab = plotTab();
+    if (pTab === "gd") return !irExcludedBands().has(colName);
+    if (pTab === "ir") {
+      const hasAny = legendEntries.some((e) =>
+        (e.label === colName + " IR" || e.label === colName + " Step"
+          || e.label === colName + " tgt IR" || e.label === colName + " tgt Step"
+          || (e.label.startsWith(colName + " corr+XO") && (e.label.endsWith(" IR") || e.label.endsWith(" Step"))))
+        && e.visible);
+      return hasAny && !irExcludedBands().has(colName);
+    }
+    return legendEntries.some((e) =>
+      (e.label === colName || e.label === colName + " \u00B0"
+        || e.label === colName + " tgt" || e.label === colName + " tgt \u00B0"
+        || e.label === colName + " FIR" || e.label === colName + " FIR \u00B0"
+        || e.label.startsWith(colName + " corr+XO"))
+      && e.visible);
+  }
+
   // Toggle all series for a given band column in SUM mode
   function toggleColumn(colName: string) {
     const pTab = plotTab();
     const onIrStep = pTab === "ir";
+    const onGd = pTab === "gd";
 
     const matching: number[] = [];
     for (let i = 0; i < legendEntries.length; i++) {
@@ -897,7 +913,7 @@ export default function FrequencyPlot() {
         if (e.label === colName + " IR" || e.label === colName + " Step"
           || e.label === colName + " tgt IR" || e.label === colName + " tgt Step"
           || (e.label.startsWith(colName + " corr+XO") && e.label.endsWith(" IR")) || (e.label.startsWith(colName + " corr+XO") && e.label.endsWith(" Step"))) matching.push(i);
-      } else {
+      } else if (!onGd) {
         // b141.104 (audit 4.21): the band's target phase and FIR curve too.
         if (e.label === colName || e.label === colName + " \u00B0"
           || e.label === colName + " tgt" || e.label === colName + " tgt \u00B0"
@@ -905,34 +921,45 @@ export default function FrequencyPlot() {
           || e.label.startsWith(colName + " corr+XO") || e.label === colName + " corr+XO \u00B0") matching.push(i);
       }
     }
-    if (matching.length === 0 && !(isSum() && onIrStep && colName !== "\u03A3")) return;
-    const allOn = matching.length > 0 && matching.every(i => legendEntries[i].visible);
+    if (matching.length === 0 && !(isSum() && (onIrStep || onGd) && colName !== "\u03A3")) return;
+    const allOn = matching.length > 0
+      ? matching.every(i => legendEntries[i].visible)
+      : !irExcludedBands().has(colName);
     const newVis = !allOn;
     const onFreq = pTab === "freq";
     for (const i of matching) {
       if (legendEntries[i].visible !== newVis) {
         setLegendEntries(i, "visible", newVis);
         if (onFreq && chart) chart.setSeries(legendEntries[i].seriesIdx, { show: newVis });
-        if (isSum()) {
+        if (onGd) {
+          const cat = legendEntries[i].category;
+          if (cat === "measurement") setShowGdMeas(newVis);
+          else if (cat === "target") setShowGdTarget(newVis);
+          else if (cat === "corrected") setShowGdCorr(newVis);
+        } else if (isSum()) {
           sumVisMap.set(legendEntries[i].label, newVis);
         } else {
           bandVisMap.set(catKey(legendEntries[i]), newVis);
         }
       }
     }
-    // Sync IR show signals when toggling Σ column on IR/Step
-    if (isSum() && (pTab === "ir") && colName === "\u03A3") {
+    if (onGd && colName === "\u03A3") {
+      gdToggleRedraw();
+      return;
     }
-    // On IR/Step: band column toggle also updates coherent sum inclusion
-    if (isSum() && (pTab === "ir") && colName !== "\u03A3") {
-      const cur = irExcludedBands().has(colName);
-      setIrExcludedBands(prev => { const s = new Set(prev); if (cur) s.delete(colName); else s.add(colName); return s; });
+    if (isSum() && onIrStep && colName === "\u03A3") {
+      irToggleRedraw();
+      return;
+    }
+    // On IR/Step and GD: band column toggle updates coherent sum inclusion in sync with newVis
+    if (isSum() && (onIrStep || onGd) && colName !== "\u03A3") {
+      setIrExcludedBands(prev => {
+        const s = new Set(prev);
+        if (newVis) s.delete(colName);
+        else s.add(colName);
+        return s;
+      });
       setIrRenderTrigger(v => v + 1);
-    }
-    if (isSum() && !onFreq && !(pTab === "ir")) {
-      if (pTab === "gd") {
-        setIrRenderTrigger(v => v + 1);
-      }
     }
   }
 
@@ -979,7 +1006,7 @@ export default function FrequencyPlot() {
         else bandVisMap.set(catKey(legendEntries[i]), newVis);
       }
     }
-    irToggleRedrawAutoY();
+    irToggleRedraw();
   }
 
   // Find a legend entry for a specific [bandName, category] cell
@@ -1068,47 +1095,30 @@ export default function FrequencyPlot() {
         }
       }
     }
-    // IR/Step: rebuild the chart (setSeries breaks scales) — b141.25: from the
-    // cached curves. A category row toggles visibility of entries that are
-    // already computed; it was still going through the recompute trigger,
-    // which is why a row click lagged while a cell click was instant.
+    // IR/Step: rebuild from cached curves keeping current Y scale steady (a9)
     if (pTab === "ir") {
-      irToggleRedrawAutoY();
+      irToggleRedraw();
     } else if (pTab === "gd") {
+      for (const i of indices) {
+        const cat = legendEntries[i].category;
+        if (cat === "measurement") setShowGdMeas(newVis);
+        else if (cat === "target") setShowGdTarget(newVis);
+        else if (cat === "corrected") setShowGdCorr(newVis);
+      }
       gdToggleRedraw();
     }
   }
 
-  // React to external "show only X" command
-  createEffect(() => {
-    const cats = plotShowOnly();
-    if (!cats || !chart) return;
-    const showSet = new Set(cats);
-    const inSum = isSum();
-    for (let i = 0; i < legendEntries.length; i++) {
-      const show = showSet.has(legendEntries[i].category);
-      if (legendEntries[i].visible !== show) {
-        setLegendEntries(i, "visible", show);
-        if (plotTab() === "freq" && chart) chart.setSeries(legendEntries[i].seriesIdx, { show });
-      }
-      // Persist so switching bands/SUM doesn't lose this state
-      if (inSum) {
-        sumVisMap.set(legendEntries[i].label, show);
-      } else {
-        bandVisMap.set(catKey(legendEntries[i]), show);
-      }
-    }
-    // For non-freq tabs: trigger rebuild
-    const pTab = plotTab();
-    // b141.25: visibility only — redraw from cache, same as the row/cell paths.
-    if (pTab === "ir") { irToggleRedraw(); }
-    else if (pTab === "gd") gdToggleRedraw();
-    setPlotShowOnly(null);
-  });
-
   // ----------------------------------------------------------------
   // Универсальный рендерер чарта
   // ----------------------------------------------------------------
+  function detachZoomBoxWindowListeners() {
+    window.removeEventListener("mousemove", handleZoomBoxMove);
+    window.removeEventListener("mouseup", handleZoomBoxUp);
+    zoomBoxActive = false;
+    if (zoomBoxEl) zoomBoxEl.style.display = "none";
+  }
+
   interface RenderInput {
     freq: number[];
     uSeries: uPlot.Series[];
@@ -1120,7 +1130,7 @@ export default function FrequencyPlot() {
   }
 
   function renderChart(input: RenderInput) {
-    if (!containerRef) return;
+    if (!containerRef || input.uData.length !== input.uSeries.length) return;
 
     // Авто-FIT: при needAutoFit не сохраняем старый масштаб
     const doAutoFit = needAutoFit();
@@ -1131,18 +1141,18 @@ export default function FrequencyPlot() {
     let savedXMin: number | null = null;
     let savedXMax: number | null = null;
 
-    if (chart && !doAutoFit) {
+    if (chart && chart.scales["mag"] && !doAutoFit) {
       const ms = chart.scales["mag"];
       if (ms?.min != null && ms?.max != null) { savedMagMin = ms.min; savedMagMax = ms.max; }
       const xs = chart.scales["x"];
       if (xs?.min != null && xs?.max != null) { savedXMin = xs.min; savedXMax = xs.max; }
     }
     // Fallback: use persisted scales from main effect (chart was already destroyed)
-    if (!savedMagMin && !doAutoFit && persistedMagMin != null) {
+    if (savedMagMin == null && !doAutoFit && persistedMagMin != null) {
       savedMagMin = persistedMagMin;
       savedMagMax = persistedMagMax;
     }
-    if (!savedXMin && !doAutoFit && persistedXMin != null) {
+    if (savedXMin == null && !doAutoFit && persistedXMin != null) {
       savedXMin = persistedXMin;
       savedXMax = persistedXMax;
     }
@@ -1170,8 +1180,6 @@ export default function FrequencyPlot() {
     const rect = containerRef.getBoundingClientRect();
     const w = Math.max(rect.width, 400);
     const h = Math.max(rect.height, 200);
-
-    if (input.uData.length !== input.uSeries.length) return;
 
     const yLabel = input.hasMeasurements ? "dBr" : "dB";
 
@@ -1208,7 +1216,7 @@ export default function FrequencyPlot() {
       {
         // b141.4: distinct cool-violet hue so the right (phase) scale reads as
         // separate from the left (magnitude) axis \u2014 reinforces "phase = dashed".
-        label: "\u0424\u0430\u0437\u0430 (\u00B0)", scale: "phase", side: 1, stroke: "#a99ad0",
+        label: L("Фаза (°)", "Phase (°)"), scale: "phase", side: 1, stroke: "#a99ad0",
         grid: { show: false },
         ticks: { stroke: "rgba(169,154,208,0.30)" },
       },
@@ -1263,6 +1271,10 @@ export default function FrequencyPlot() {
     curMagMax = savedMagMax ?? fit.max;
 
     const allSeries = input.uSeries;
+    const legForCursor = mergedLegend ?? input.legend ?? [];
+    const labelBySeries = new Map<number, string>();
+    for (const le of legForCursor) labelBySeries.set(le.seriesIdx, le.label);
+    let lastFreqCursorIdx: number | null | undefined = undefined;
 
     const opts: uPlot.Options = {
       width: w, height: h, series: allSeries,
@@ -1275,19 +1287,11 @@ export default function FrequencyPlot() {
       legend: { show: false },
       cursor: { drag: { x: false, y: false, setScale: false } },
       hooks: {
-        setScale: [
-          (u: uPlot, key: string) => {
-            if (key !== "x") return;
-            if (peqDragActive) return; // don't sync X during PEQ drag
-            const s = u.scales["x"];
-            if (s?.min != null && s?.max != null && s.min > 0) {
-              setSharedXScale({ min: s.min, max: s.max });
-            }
-          },
-        ],
         setCursor: [
           (u: uPlot) => {
             const idx = u.cursor.idx;
+            if (idx === lastFreqCursorIdx) return;
+            lastFreqCursorIdx = idx;
             if (idx == null || idx < 0 || idx >= u.data[0].length) {
               setCursorFreq("—"); setCursorSPL("—"); setCursorPhase("—");
               setCursorValues([]);
@@ -1300,7 +1304,6 @@ export default function FrequencyPlot() {
             const vals: { label: string; color: string; value: string }[] = [];
             let firstSPL: string | null = null;
             let firstPhase: string | null = null;
-            const leg = mergedLegend ?? input.legend ?? [];
 
             for (let si = 1; si < u.series.length; si++) {
               if (!u.series[si].show) continue;
@@ -1313,11 +1316,9 @@ export default function FrequencyPlot() {
               const unit = isMag ? " " + yLabel : isPhase ? "°" : ""; // b141.104 (4.15): dB without measurements
               const formatted = v.toFixed(1) + unit;
               const color = orig.stroke ?? "#ccc";
-              const label = orig.label ?? `s${si}`;
+              const label = labelBySeries.get(si) ?? orig.label ?? `s${si}`;
 
-              // Find short label from legend
-              const le = leg.find((e: LegendEntry) => e.seriesIdx === si);
-              vals.push({ label: le?.label ?? label, color, value: formatted });
+              vals.push({ label, color, value: formatted });
 
               if (isMag && !firstSPL) firstSPL = formatted;
               if (isPhase && !firstPhase) firstPhase = formatted;
@@ -1609,23 +1610,6 @@ export default function FrequencyPlot() {
     onCleanup(() => observer.disconnect());
   });
 
-  // Sync X-scale from PeqResponsePlot (or any other plot that sets sharedXScale)
-  // Skip for IR/Step — they use their own linear X range (irCurXMin/irCurXMax)
-  createEffect(() => {
-    const xs = sharedXScale();
-    if (!chart) return;
-    const pTab = untrack(() => plotTab());
-    if (pTab === "ir") return;
-    const cur = chart.scales["x"];
-    if (cur?.min != null && cur?.max != null) {
-      // Only update if significantly different to avoid loops
-      if (Math.abs(cur.min - xs.min) < 0.01 && Math.abs(cur.max - xs.max) < 0.01) return;
-    }
-    suppressXScaleSync(() => {
-      chart!.setScale("x", { min: xs.min, max: xs.max });
-    });
-  });
-
   // IR/Step: saved user zoom for restore after rebuild
   let irUserXScale: { min: number; max: number } | null = null;
   let irUserYScale: { min: number; max: number } | null = null;
@@ -1812,22 +1796,26 @@ export default function FrequencyPlot() {
     const showTarget = appState.showTarget;
     const sumMode = isSum();
     const band = activeBand();
-    const _bv = bandsVersion();
-    const _tab = activeTab();
-    const _fsnaps = band ? freqSnapshots(band.id) : [];
+    void bandsVersion();
+    void lang();
+    void (band ? freqSnapshots(band.id) : null);
     const dragging = peqDragging();
     const pTab = plotTab();
-    const _irTrigger = irRenderTrigger(); // track: force IR re-render from legend band toggles
+    void irRenderTrigger(); // track: force IR re-render from legend band toggles
 
     // b141.2: Export-tab preview is computed inside renderExportTab from the
     // export/FIR signals below. Read them HERE so the effect registers them as
     // dependencies — otherwise changing Sample Rate / Taps / Window / any FIR
     // param leaves the preview stale until some other tracked signal fires,
     // while the exported WAV already uses the new values (preview ≠ export).
-    if (pTab === "export") {
+    if (pTab === "export" || pTab === "freq") {
       exportSampleRate(); exportTaps(); exportWindow();
       firMaxBoost(); firNoiseFloor(); firIterations(); firFreqWeighting();
       firNarrowbandLimit(); firNbSmoothingOct(); firNbMaxExcess();
+    }
+    if (sumMode && pTab === "freq") {
+      sumPhaseAutoRef();
+      sumPhaseManualRefMs();
     }
 
     if (debounceTimer) clearTimeout(debounceTimer);
@@ -1873,11 +1861,19 @@ export default function FrequencyPlot() {
       irUserXScale = null;
       irUserYScale = null;
     }
-    // On freq tab: don't destroy here — renderChart will replace seamlessly (no flash gap)
-    // On other tabs: destroy immediately
+    // Destroy upfront ONLY when switching across incompatible chart types;
+    // same-tab rebuilds swap oldChart seamlessly when new uPlot mounts (zero flash).
+    const switchingChartKind =
+      (pTab === "ir" && !chartIsIr)
+      || (pTab !== "ir" && !!chartIsIr)
+      || (pTab === "gd" && !chartIsGd)
+      || (pTab !== "gd" && !!chartIsGd);
     if (pTab !== "freq") {
-      try { if (chart) { chart.destroy(); chart = undefined; } } catch (_) { chart = undefined; }
       chartBandId = null;
+      detachZoomBoxWindowListeners();
+    }
+    if (switchingChartKind) {
+      try { if (chart) { chart.destroy(); chart = undefined; } } catch (_) { chart = undefined; }
     }
 
     if (pTab === "ir" || pTab === "gd") {
@@ -1898,6 +1894,7 @@ export default function FrequencyPlot() {
         renderBandMode(band, showPhase, showMag, showTarget);
       } else {
         try { if (chart) { chart.destroy(); chart = undefined; } } catch (_) { chart = undefined; }
+        chartBandId = null;
         setShowLegend(false);
         setCursorFreq("—"); setCursorSPL("—"); setCursorPhase("—");
       }
@@ -1923,7 +1920,7 @@ export default function FrequencyPlot() {
     // Nothing to show: no chart, no metrics, no FIR route of another band.
     const clearExport = () => {
       try { if (chart) { chart.destroy(); chart = undefined; } } catch (_) { chart = undefined; }
-      setShowLegend(false); setExportFirRoute(null); setExportMetrics(null);
+      setShowLegend(false); setExportFirRoute(null); setExportMetrics(null); setExpSnapGroups([]);
       setCursorFreq("—"); setCursorSPL("—"); setCursorPhase("—"); setCursorValues([]);
     };
     if (!band || !band.target) {
@@ -1932,7 +1929,10 @@ export default function FrequencyPlot() {
       return;
     }
 
-    setExportComputing(true);
+    let spinTimer: ReturnType<typeof setTimeout> | null = setTimeout(() => {
+      spinTimer = null;
+      if (myExport === exportRenderGen) setExportComputing(true);
+    }, 80);
     try {
       const sr = exportSampleRate();
       const taps = exportTaps();
@@ -2039,9 +2039,13 @@ export default function FrequencyPlot() {
       const expClr = { model: ecf.target, fir: ecf.corrected, modelPhase: ecf.targetPhase, firPhase: ecf.correctedPhase };
       setExportColors(expClr);
 
-      // Render chart
-      try { if (chart) { chart.destroy(); chart = undefined; } } catch (_) { chart = undefined; }
-      if (!containerRef) return;
+      // Render chart seamlessly (destroy oldChart after new uPlot mounts — zero flash)
+      const oldExpChart = chart;
+      chart = undefined;
+      if (!containerRef) {
+        if (oldExpChart) { try { oldExpChart.destroy(); } catch (_) {} }
+        return;
+      }
       const rect = containerRef.getBoundingClientRect();
 
       // Wrap phase for display. b141.100: an inverted band's file is negated
@@ -2069,29 +2073,34 @@ export default function FrequencyPlot() {
           { stroke: "#9b9ba6", grid: { stroke: "rgba(255,255,255,0.12)" }, ticks: { stroke: "rgba(255,255,255,0.20)" }, ...(freqAxisTicks as Partial<uPlot.Axis>) },
           { label: "dB", scale: "mag", stroke: "#9b9ba6", grid: { stroke: "rgba(255,255,255,0.12)" }, ticks: { stroke: "rgba(255,255,255,0.20)" },
             values: (_u: uPlot, vals: number[]) => vals.map(v => v == null ? "" : v.toFixed(1)), size: 50 },
-          { label: "Phase (°)", scale: "phase", side: 1, stroke: "#9b9ba6",
+          { label: L("Фаза (°)", "Phase (°)"), scale: "phase", side: 1, stroke: "#9b9ba6",
             grid: { show: false }, ticks: { stroke: "rgba(255,255,255,0.20)" } },
         ],
         legend: { show: false },
         cursor: { drag: { x: false, y: false, setScale: false } },
         hooks: {
-          setCursor: [(u: uPlot) => {
-            const idx = u.cursor.idx;
-            if (idx == null || idx < 0 || idx >= u.data[0].length) { setCursorFreq("—"); setCursorSPL("—"); setCursorValues([]); return; }
-            const f = u.data[0][idx];
-            setCursorFreq(f != null ? fmtFreq(f) : "—");
-            // b141.104 (audit 4.20): hidden curves are not read out.
-            const at = (k: number) => (u.series[k]?.show === false ? null : u.data[k]?.[idx]);
-            const m = at(1); const r = at(2);
-            const mp = at(3); const rp = at(4);
-            const vals: { label: string; color: string; value: string }[] = [];
-            if (m != null) vals.push({ label: "Model", color: expClr.model, value: (m as number).toFixed(1) + " dB" });
-            if (r != null) vals.push({ label: "FIR", color: expClr.fir, value: (r as number).toFixed(1) + " dB" });
-            if (mp != null) vals.push({ label: "Model°", color: expClr.modelPhase, value: (mp as number).toFixed(1) + "°" });
-            if (rp != null) vals.push({ label: "FIR°", color: expClr.firPhase, value: (rp as number).toFixed(1) + "°" });
-            setCursorValues(vals);
-            setCursorSPL(vals.map(v => `${v.label}: ${v.value}`).join(" ") || "—");
-          }],
+          setCursor: [(() => {
+            let lastExpCursorIdx: number | null | undefined = undefined;
+            return (u: uPlot) => {
+              const idx = u.cursor.idx;
+              if (idx === lastExpCursorIdx) return;
+              lastExpCursorIdx = idx;
+              if (idx == null || idx < 0 || idx >= u.data[0].length) { setCursorFreq("—"); setCursorSPL("—"); setCursorValues([]); return; }
+              const f = u.data[0][idx];
+              setCursorFreq(f != null ? fmtFreq(f) : "—");
+              // b141.104 (audit 4.20): hidden curves are not read out.
+              const at = (k: number) => (u.series[k]?.show === false ? null : u.data[k]?.[idx]);
+              const m = at(1); const r = at(2);
+              const mp = at(3); const rp = at(4);
+              const vals: { label: string; color: string; value: string }[] = [];
+              if (m != null) vals.push({ label: "Model", color: expClr.model, value: (m as number).toFixed(1) + " dB" });
+              if (r != null) vals.push({ label: "FIR", color: expClr.fir, value: (r as number).toFixed(1) + " dB" });
+              if (mp != null) vals.push({ label: "Model°", color: expClr.modelPhase, value: (mp as number).toFixed(1) + "°" });
+              if (rp != null) vals.push({ label: "FIR°", color: expClr.firPhase, value: (rp as number).toFixed(1) + "°" });
+              setCursorValues(vals);
+              setCursorSPL(vals.map(v => `${v.label}: ${v.value}`).join(" ") || "—");
+            };
+          })()],
         },
       };
       // Compute Y fit range from the visible data. Only auto-fit if not
@@ -2111,6 +2120,9 @@ export default function FrequencyPlot() {
       lastExportBandId = band.id;
       // Export snapshots
       const expData: (number | null)[][] = [freq, normModelMag, firResult.realized_mag, wrappedModelPhase, wrappedFirPhase];
+      const nextExpGroups: {
+        num: string; color: string; magIdx: number | null; phIdx: number | null; magOn: boolean; phOn: boolean;
+      }[] = [];
       {
         const snaps = untrack(() => plotSnapshots(band.id, "export"));
         const interpSnap = (srcFreq: number[], srcData: number[]) =>
@@ -2120,27 +2132,41 @@ export default function FrequencyPlot() {
           interpPhaseOnGrid(srcFreq, srcData, freq, { outside: "nan" }) as number[];
         for (const snap of snaps) {
           if (!snap.freq || (!snap.exportMag && !snap.exportPhase)) continue;
+          const num = snap.label.match(/^Snap (\d+)/)?.[1] ?? snap.label;
+          let magIdx: number | null = null;
+          let phIdx: number | null = null;
+          const magOn = expSnapVis.get(`${snap.label}:mag`) ?? true;
+          const phOn = expSnapVis.get(`${snap.label}:ph`) ?? true;
           if (snap.exportMag) {
-            opts.series.push({ label: snap.label, stroke: snap.color, width: 1, dash: [4, 3], scale: "mag" });
+            magIdx = opts.series.length;
+            opts.series.push({ label: snap.label, stroke: snap.color, width: 1, dash: [4, 3], scale: "mag", show: magOn });
             expData.push(interpSnap(snap.freq, snap.exportMag));
           }
           if (snap.exportPhase) {
-            opts.series.push({ label: snap.label + " °", stroke: snap.color + "80", width: 1, dash: [4, 3], scale: "phase" });
+            phIdx = opts.series.length;
+            opts.series.push({ label: snap.label + " °", stroke: snap.color + "80", width: 1, dash: [4, 3], scale: "phase", show: phOn });
             expData.push(interpSnapPh(snap.freq, snap.exportPhase));
           }
+          nextExpGroups.push({ num, color: snap.color, magIdx, phIdx, magOn, phOn });
         }
       }
+      setExpSnapGroups(nextExpGroups);
       try {
         chart = new uPlot(opts, expData as uPlot.AlignedData, containerRef);
+        if (oldExpChart) { try { oldExpChart.destroy(); } catch (_) {} }
         // Apply persisted visibility
         if (!showExpModel()) chart.setSeries(1, { show: false });
         if (!showExpFir()) chart.setSeries(2, { show: false });
         if (!showExpModelPh()) chart.setSeries(3, { show: false });
         if (!showExpFirPh()) chart.setSeries(4, { show: false });
-      } catch (e) { console.error(e); }
+      } catch (e) {
+        console.error(e);
+        if (oldExpChart) { try { oldExpChart.destroy(); } catch (_) {} }
+      }
     } catch (e) {
       console.error("Export tab render failed:", e);
     } finally {
+      if (spinTimer) { clearTimeout(spinTimer); spinTimer = null; }
       // b141.104 (audit 4.4): every exit clears the «Расчёт FIR…» overlay —
       // a render overtaken by another tab (gen check above) used to leave it
       // up for good. A newer Export render owns the flag, so only the latest
@@ -2231,6 +2257,7 @@ export default function FrequencyPlot() {
     const targetOnlySum = sumMode && allBands.length === 0 && sumBands.length > 0;
     if (allBands.length === 0 && !targetOnlySum) {
       try { if (chart) { chart.destroy(); chart = undefined; } } catch (_) { chart = undefined; }
+      setLegendEntries([]);
       setShowLegend(false);
       setCursorFreq("—"); setCursorSPL("—"); setCursorPhase("—");
       return;
@@ -2564,8 +2591,12 @@ export default function FrequencyPlot() {
     preRingMs: number | null,
     irCfg: { db: boolean; masking: boolean },
   ) {
-    try { if (chart) { chart.destroy(); chart = undefined; } } catch (_) { chart = undefined; }
-    if (!containerRef) return;
+    const oldIrChart = chart;
+    chart = undefined;
+    if (!containerRef) {
+      if (oldIrChart) { try { oldIrChart.destroy(); } catch (_) {} }
+      return;
+    }
     const rect = containerRef.getBoundingClientRect();
     const w = Math.max(rect.width, 400);
     const h = Math.max(rect.height, 200);
@@ -2577,7 +2608,10 @@ export default function FrequencyPlot() {
     // Reference time axis: first measurement band's raw timeMs (no peak alignment);
     // a project of targets only (b141.117) takes the first target's.
     const refBand = measBands[0] ?? targetBands[0] ?? targetSum;
-    if (!refBand) return;
+    if (!refBand) {
+      if (oldIrChart) { try { oldIrChart.destroy(); } catch (_) {} }
+      return;
+    }
     const timeMs = [...refBand.timeMs];
 
     // Find peak time for view centering only (no shifting)
@@ -2850,18 +2884,6 @@ export default function FrequencyPlot() {
     if (!inSum) setShowLegend(false);
     setCursorValues([]);
 
-    // Update irColors signal for band mode toolbar
-    if (!inSum && measBands.length > 0) {
-      const cf = bandColorFamily(measBands[0].bandColor);
-      setIrColors({
-        measIr: stripAlpha(cf.meas), measStep: stripAlpha(cf.measPhase),
-        targetIr: cf.target, targetStep: cf.targetPhase,
-        corrIr: cf.corrected, corrStep: cf.correctedPhase,
-      });
-    } else if (inSum) {
-      setIrColors(sumClr);
-    }
-
     const opts: uPlot.Options = {
       width: w, height: h,
       series: uSeries,
@@ -2870,7 +2892,7 @@ export default function FrequencyPlot() {
         y: { auto: false, range: () => [irCurYMin, irCurYMax] as uPlot.Range.MinMax },
       },
       axes: [
-        { label: "ms", stroke: "#9b9ba6", grid: { stroke: "rgba(255,255,255,0.12)" }, ticks: { stroke: "rgba(255,255,255,0.20)" },
+        { label: L("мс", "ms"), stroke: "#9b9ba6", grid: { stroke: "rgba(255,255,255,0.12)" }, ticks: { stroke: "rgba(255,255,255,0.20)" },
           values: (_u: uPlot, vals: number[]) => vals.map(v => v == null ? "" : v.toFixed(1)) },
         { label: isDb ? "dBr" : "%", scale: "y", stroke: "#9b9ba6", grid: { stroke: "rgba(255,255,255,0.12)" }, ticks: { stroke: "rgba(255,255,255,0.20)" },
           values: (_u: uPlot, vals: number[]) => vals.map(v => v == null ? "" : isDb ? v.toFixed(0) : v.toFixed(0) + "%"), size: 50 },
@@ -2945,39 +2967,46 @@ export default function FrequencyPlot() {
           }
           ctx.restore();
         }] : [],
-        setCursor: [(u: uPlot) => {
-          const idx = u.cursor.idx;
-          if (idx == null || idx < 0 || idx >= u.data[0].length) { setCursorFreq("—"); setCursorSPL("—"); setCursorValues([]); return; }
-          const t = u.data[0][idx];
-          setCursorFreq(t != null ? (t as number).toFixed(2) + " ms" : "—");
-          // b141.104 (audit 4.15): per-curve values in their colours, like
-          // the other tabs — they used to land under «SPL:» with «Phase: —».
-          const vals: { label: string; color: string; value: string }[] = [];
-          for (let si = 1; si < u.series.length; si++) {
-            if (!u.series[si].show) continue;
-            const v = u.data[si]?.[idx];
-            if (v == null || !isFinite(v as number) || (v as number) <= -190) continue;
-            const stroke = (uSeries[si] as any)?.stroke; // the option (uPlot turns its own into a function)
-            vals.push({
-              label: String(u.series[si].label ?? ""),
-              color: typeof stroke === "string" && stroke !== "transparent" ? stroke : "#ccc",
-              value: isDb ? `${(v as number).toFixed(0)} dB` : `${(v as number).toFixed(1)}%`,
-            });
-          }
-          setCursorValues(vals);
-          setCursorSPL("—");
-        }],
+        setCursor: [(() => {
+          let lastIrCursorIdx: number | null | undefined = undefined;
+          return (u: uPlot) => {
+            const idx = u.cursor.idx;
+            if (idx === lastIrCursorIdx) return;
+            lastIrCursorIdx = idx;
+            if (idx == null || idx < 0 || idx >= u.data[0].length) { setCursorFreq("—"); setCursorSPL("—"); setCursorValues([]); return; }
+            const t = u.data[0][idx];
+            setCursorFreq(t != null ? (t as number).toFixed(2) + " ms" : "—");
+            const vals: { label: string; color: string; value: string }[] = [];
+            for (let si = 1; si < u.series.length; si++) {
+              if (!u.series[si].show) continue;
+              const v = u.data[si]?.[idx];
+              if (v == null || !isFinite(v as number) || (v as number) <= -190) continue;
+              const stroke = (uSeries[si] as any)?.stroke;
+              vals.push({
+                label: String(u.series[si].label ?? ""),
+                color: typeof stroke === "string" && stroke !== "transparent" ? stroke : "#ccc",
+                value: isDb ? `${(v as number).toFixed(0)} dB` : `${(v as number).toFixed(1)}%`,
+              });
+            }
+            setCursorValues(vals);
+            setCursorSPL("—");
+          };
+        })()],
       },
     };
     try {
       chart = new uPlot(opts, uDataArr as uPlot.AlignedData, containerRef);
+      if (oldIrChart) { try { oldIrChart.destroy(); } catch (_) {} }
       // Restore user zoom if saved (irCurYMin/Max already set from data or saved scale)
       if (irUserXScale) {
         irRestoreScales();
       }
       setLegendEntries(irLegend);
       setShowLegend(true);
-    } catch (e) { console.error("IR chart error:", e); }
+    } catch (e) {
+      console.error("IR chart error:", e);
+      if (oldIrChart) { try { oldIrChart.destroy(); } catch (_) {} }
+    }
   }
 
   function renderGdChart(
@@ -2986,8 +3015,12 @@ export default function FrequencyPlot() {
     clr: { meas: string; target: string; corr: string } = defaultGdColors,
     cfg: { meas: boolean; target: boolean; corr: boolean } = { meas: true, target: true, corr: true },
   ) {
-    try { if (chart) { chart.destroy(); chart = undefined; } } catch (_) { chart = undefined; }
-    if (!containerRef) return;
+    const oldGdChart = chart;
+    chart = undefined;
+    if (!containerRef) {
+      if (oldGdChart) { try { oldGdChart.destroy(); } catch (_) {} }
+      return;
+    }
     const rect = containerRef.getBoundingClientRect();
     const w = Math.max(rect.width, 400);
     const h = Math.max(rect.height, 200);
@@ -3009,12 +3042,12 @@ export default function FrequencyPlot() {
     uDataArr.push(corrGdMs ?? emptyData);
 
     // GD snapshots
+    const gdSnapEntries: LegendEntry[] = [];
     {
       const band = activeBand();
       const snaps = band ? plotSnapshots(band.id, "gd") : [];
       for (const snap of snaps) {
         if (snap.freq && snap.gdMs) {
-          // Resample snapshot onto current freq grid
           const snapData = freq.map(f => {
             if (f < snap.freq![0] || f > snap.freq![snap.freq!.length - 1]) return NaN;
             let lo = 0, hi = snap.freq!.length - 1;
@@ -3023,8 +3056,11 @@ export default function FrequencyPlot() {
             const frac = dt > 0 ? (f - snap.freq![lo]) / dt : 0;
             return snap.gdMs![lo] + frac * (snap.gdMs![hi] - snap.gdMs![lo]);
           });
-          uSeries.push({ label: snap.label, stroke: snap.color, width: 1, dash: [4, 3], scale: "y", show: true });
+          const vis = bandVisMap.get(snap.label) !== false;
+          const sIdx = uSeries.length;
+          uSeries.push({ label: snap.label, stroke: snap.color, width: 1.5, dash: [4, 3], scale: "y", show: vis });
           uDataArr.push(snapData);
+          gdSnapEntries.push({ label: snap.label, color: snap.color, dash: true, visible: vis, seriesIdx: sIdx, category: "snapshot" });
         }
       }
     }
@@ -3046,7 +3082,20 @@ export default function FrequencyPlot() {
     }
     gdCurYMin = yMin; gdCurYMax = yMax;
 
-    if (!isSum()) setShowLegend(false);
+    const inSum = isSum();
+    const stripAlpha = (c: string) => c.length === 9 ? c.slice(0, 7) : c;
+    const gdLegend: LegendEntry[] = [];
+    if (measGdMs.some((v) => Number.isFinite(v))) {
+      gdLegend.push({ label: inSum ? "\u03A3 meas GD" : "Meas GD", color: stripAlpha(clr.meas), dash: false, visible: cfg.meas, seriesIdx: 1, category: "measurement" });
+    }
+    if (targetGdMs != null) {
+      gdLegend.push({ label: inSum ? "\u03A3 target GD" : "Target GD", color: clr.target, dash: true, visible: cfg.target, seriesIdx: 2, category: "target" });
+    }
+    if (corrGdMs != null) {
+      gdLegend.push({ label: inSum ? "\u03A3 corrected GD" : "Corr GD", color: clr.corr, dash: false, visible: cfg.corr, seriesIdx: 3, category: "corrected" });
+    }
+    gdLegend.push(...gdSnapEntries);
+
     setCursorValues([]);
 
     const opts: uPlot.Options = {
@@ -3058,32 +3107,42 @@ export default function FrequencyPlot() {
       },
       axes: [
         { stroke: "#9b9ba6", grid: { stroke: "rgba(255,255,255,0.12)" }, ticks: { stroke: "rgba(255,255,255,0.20)" }, ...(freqAxisTicks as Partial<uPlot.Axis>) },
-        { label: "ms", scale: "y", stroke: "#9b9ba6", grid: { stroke: "rgba(255,255,255,0.12)" }, ticks: { stroke: "rgba(255,255,255,0.20)" },
+        { label: L("мс", "ms"), scale: "y", stroke: "#9b9ba6", grid: { stroke: "rgba(255,255,255,0.12)" }, ticks: { stroke: "rgba(255,255,255,0.20)" },
           values: (_u: uPlot, vals: number[]) => vals.map(v => v == null ? "" : v.toFixed(1)), size: 50 },
       ],
       legend: { show: false },
       cursor: { drag: { x: false, y: false, setScale: false } },
       hooks: {
-        setCursor: [(u: uPlot) => {
-          const idx = u.cursor.idx;
-          if (idx == null || idx < 0 || idx >= u.data[0].length) { setCursorFreq("—"); setCursorSPL("—"); setCursorValues([]); return; }
-          const f = u.data[0][idx];
-          setCursorFreq(f != null ? fmtFreq(f) : "—");
-          // b141.104 (audit 4.20): hidden curves are not read out.
-          const at = (k: number) => (u.series[k]?.show === false ? null : u.data[k]?.[idx]);
-          const vals: { label: string; color: string; value: string }[] = [];
-          const m = at(1); if (m != null && isFinite(m as number)) vals.push({ label: "Meas", color: clr.meas, value: (m as number).toFixed(2) + " ms" });
-          const t = at(2); if (t != null && isFinite(t as number)) vals.push({ label: "Target", color: clr.target, value: (t as number).toFixed(2) + " ms" });
-          const c = at(3); if (c != null && isFinite(c as number)) vals.push({ label: "Corr", color: clr.corr, value: (c as number).toFixed(2) + " ms" });
-          setCursorValues(vals);
-          setCursorSPL(vals.length > 0 ? vals.map(v => v.value).join(" / ") : "—");
-        }],
+        setCursor: [(() => {
+          let lastGdCursorIdx: number | null | undefined = undefined;
+          return (u: uPlot) => {
+            const idx = u.cursor.idx;
+            if (idx === lastGdCursorIdx) return;
+            lastGdCursorIdx = idx;
+            if (idx == null || idx < 0 || idx >= u.data[0].length) { setCursorFreq("—"); setCursorSPL("—"); setCursorValues([]); return; }
+            const f = u.data[0][idx];
+            setCursorFreq(f != null ? fmtFreq(f) : "—");
+            const at = (k: number) => (u.series[k]?.show === false ? null : u.data[k]?.[idx]);
+            const vals: { label: string; color: string; value: string }[] = [];
+            const m = at(1); if (m != null && isFinite(m as number)) vals.push({ label: "Meas", color: clr.meas, value: (m as number).toFixed(2) + " ms" });
+            const t = at(2); if (t != null && isFinite(t as number)) vals.push({ label: "Target", color: clr.target, value: (t as number).toFixed(2) + " ms" });
+            const c = at(3); if (c != null && isFinite(c as number)) vals.push({ label: "Corr", color: clr.corr, value: (c as number).toFixed(2) + " ms" });
+            setCursorValues(vals);
+            setCursorSPL(vals.length > 0 ? vals.map(v => v.value).join(" / ") : "—");
+          };
+        })()],
       },
     };
     try {
       cacheOrigStrokes(uSeries);
       chart = new uPlot(opts, uDataArr as uPlot.AlignedData, containerRef);
-    } catch (e) { console.error(e); }
+      if (oldGdChart) { try { oldGdChart.destroy(); } catch (_) {} }
+      setLegendEntries(gdLegend);
+      setShowLegend(gdLegend.length > 0);
+    } catch (e) {
+      console.error(e);
+      if (oldGdChart) { try { oldGdChart.destroy(); } catch (_) {} }
+    }
   }
 
   // ----------------------------------------------------------------
@@ -3091,13 +3150,13 @@ export default function FrequencyPlot() {
   // ----------------------------------------------------------------
   async function renderBandMode(band: BandState, showPhase: boolean, showMag: boolean, showTarget: boolean) {
     const gen = ++renderGen;
-    lastFreqBandId = null; // b141.104 (4.22): no SNAP until this band's chart is up
+    if (chartBandId !== band.id) chartBandId = null; // block SNAP during band switch until new chart is up
     zoomCenter = 0; // reset before async — will be recalculated from measurement
     // b141.77: the EXPORTED FIR's realized response, drawn as «FIR» next to the
     // model «Corrected». Same request as the WAV export (metadata only, shared
     // cache), started now — in parallel with the main evaluation and with the
     // export settings read synchronously so the render effect tracks them.
-    const firPromise = band.targetEnabled && band.measurement
+    const firPromise = band.targetEnabled && (band.measurement || (band.peqBands?.length ?? 0) > 0)
       ? evaluateBandFull(firExportRequest(band, { omitImpulse: true })).catch((e) => {
           console.warn("[SPL FIR] export FIR failed:", e); return null;
         })
@@ -3155,6 +3214,7 @@ export default function FrequencyPlot() {
 
       if (!result.freq) {
         try { if (chart) { chart.destroy(); chart = undefined; } } catch (_) { chart = undefined; }
+        chartBandId = null;
         setShowLegend(false);
         setCursorFreq("—"); setCursorSPL("—"); setCursorPhase("—");
         return;
@@ -3184,8 +3244,7 @@ export default function FrequencyPlot() {
       const legend: LegendEntry[] = [];
       let sIdx = 1;
 
-      const isTargetTab = activeTab() === "target";
-      const measVisible = !isTargetTab; // hide raw measurement on target tab (PEQ curves shown instead)
+      const measVisible = true;
 
       // Derive color family from band color
       const cf = bandColorFamily(band.color);
@@ -3228,6 +3287,31 @@ export default function FrequencyPlot() {
       activePeqDots = null;
       const hasPeq = band.peqBands && band.peqBands.length > 0;
       const hasFilters = band.targetEnabled && (band.target.high_pass || band.target.low_pass);
+      if (!result.measurement && hasPeq && showMag && evalRes.peqMag) {
+        const firForShift = await firPromise;
+        if (gen !== renderGen) return;
+        peqFileShiftDb = firForShift?.fir
+          ? (band.target.reference_level_db ?? 0) - firForShift.fir.normDb
+          : 0;
+        const peqOnly = evalRes.peqMag.map((v: number) => v + zoomCenter + peqFileShiftDb);
+        const enabledBands = band.peqBands!.filter((b: PeqBand) => b.enabled);
+        const dotIndices = new Set<number>();
+        for (const pb of enabledBands) {
+          let bestIdx = 0, bestDist = Infinity;
+          for (let k = 0; k < result.freq!.length; k++) {
+            const d = Math.abs(result.freq![k] - pb.freq_hz);
+            if (d < bestDist) { bestDist = d; bestIdx = k; }
+          }
+          dotIndices.add(bestIdx);
+        }
+        const peqSIdx = sIdx;
+        uSeries.push({ label: "PEQ dB", stroke: PEQ_COLOR, width: 1.5, scale: "mag", points: { show: false } });
+        uData.push(peqOnly);
+        legend.push({ label: "PEQ", color: PEQ_COLOR, dash: false, visible: true, seriesIdx: sIdx, category: "peq" });
+        sIdx++;
+        peqDotsInfo = { seriesIdx: peqSIdx, dataIndices: dotIndices };
+        activePeqDots = peqDotsInfo;
+      }
       if (result.measurement && (hasPeq || hasFilters)) {
         try {
           const isHybrid = exportHybridPhase();
@@ -3392,43 +3476,9 @@ export default function FrequencyPlot() {
             legend.push({ label: "FIR °", color: cf.targetPhase, dash: true, visible: true, seriesIdx: sIdx, category: "fir" });
             sIdx++;
           }
-
-          // Save per-category data for snapshot capture (raw, pre-normalization)
-          lastCorrData.freq = result.freq!;
-          lastCorrData.mag = fullCorrected ? [...fullCorrected] : [];
-          lastCorrData.phase = fullCorrectedPhase ? wrapPhase(fullCorrectedPhase) : [];
         } catch (e) {
           console.warn("Correction computation failed:", e);
         }
-      } else {
-        // No corrected curve — fallback to target or measurement for snapshot
-        if (result.targetMag) {
-          lastCorrData.freq = result.freq!;
-          lastCorrData.mag = [...result.targetMag];
-          lastCorrData.phase = result.targetPhase ? wrapPhase(polarityPhase(result.targetPhase, !!band.inverted)) : [];
-        } else if (result.measurement) {
-          lastCorrData.freq = [...result.measurement.freq];
-          lastCorrData.mag = [...result.measurement.magnitude];
-          lastCorrData.phase = result.measurement.phase ? wrapPhase(result.measurement.phase) : [];
-        } else {
-          lastCorrData.freq = [];
-          lastCorrData.mag = [];
-          lastCorrData.phase = [];
-        }
-      }
-
-      // Save measurement and target data for snapshot capture
-      if (result.measurement) {
-        lastMeasData.freq = [...result.measurement.freq];
-        lastMeasData.mag = [...result.measurement.magnitude];
-        lastMeasData.phase = result.measurement.phase ? wrapPhase(result.measurement.phase) : [];
-      }
-      if (result.targetMag) {
-        lastTargetData.freq = result.freq!;
-        lastTargetData.mag = [...result.targetMag];
-        lastTargetData.phase = result.targetPhase ? wrapPhase(polarityPhase(result.targetPhase, !!band.inverted)) : [];
-      } else {
-        lastTargetData.freq = []; lastTargetData.mag = []; lastTargetData.phase = [];
       }
 
       // Floor bounce
@@ -3437,60 +3487,6 @@ export default function FrequencyPlot() {
       if (fb && fb.enabled) {
         const fbResult = computeFloorBounce(fb.speakerHeight, fb.micHeight, fb.distance);
         floorBounceNulls = fbResult.nullFreqs;
-      }
-
-      // --- Snapshot overlays (per-band) ---
-      const snaps = freqSnapshots(band.id);
-      // b141.104 (audit 4.24): a snapshot ends where its own grid ends (a
-      // gap, as on GD/Export) — it was continued by a flat line of its edge
-      // value.
-      const gapOutside = (a: (number | null)[]): (number | null)[] =>
-        a.map((v) => (v == null || Number.isNaN(v) ? null : v));
-      for (const snap of snaps) {
-        const interpolateArr = (srcArr: (number | null)[]): (number | null)[] => {
-          if (snap.freq.length === result.freq!.length && snap.freq[0] === result.freq![0]) {
-            return srcArr;
-          }
-          return gapOutside(interpOnGrid(snap.freq, srcArr, result.freq!, { outside: "nan" }));
-        };
-        // b141.9: wrapped phase — shortest-arc interp (null gaps still propagate).
-        const interpolatePhaseArr = (srcArr: (number | null)[]): (number | null)[] => {
-          if (snap.freq.length === result.freq!.length && snap.freq[0] === result.freq![0]) {
-            return srcArr;
-          }
-          return gapOutside(interpPhaseOnGrid(snap.freq, srcArr, result.freq!, { outside: "nan" }));
-        };
-
-        const snapMag = snap.mag.length > 0 ? interpolateArr(snap.mag as (number | null)[]) as number[] : null;
-        const snapPhase = snap.phase.length > 0 ? interpolatePhaseArr(snap.phase) : null;
-
-        // Magnitude series (only if captured)
-        if (snapMag && snapMag.length > 0) {
-          uSeries.push({
-            label: `${snap.label} dB`,
-            stroke: snap.color,
-            width: 1.5,
-            dash: [4, 3],
-            scale: "mag",
-          });
-          uData.push(snapMag);
-          legend.push({ label: snap.label, color: snap.color, dash: true, visible: true, seriesIdx: sIdx, category: "snapshot" });
-          sIdx++;
-        }
-
-        // Phase series (only if captured)
-        if (snapPhase && snapPhase.some(v => v != null)) {
-          uSeries.push({
-            label: `${snap.label} \u00B0`,
-            stroke: snap.color,
-            width: 1,
-            dash: [2, 2],
-            scale: "phase",
-          });
-          uData.push(snapPhase as number[]);
-          legend.push({ label: `${snap.label} \u00B0`, color: snap.color, dash: true, visible: true, seriesIdx: sIdx, category: "snapshot" });
-          sIdx++;
-        }
       }
 
       // b140.3.2: faded extension series — measurement / corrected synthesized
@@ -3519,7 +3515,7 @@ export default function FrequencyPlot() {
         uData.push(extMeasOnly as unknown as number[]);
         legend.push({
           label: "Meas (ext)", color: fadedMeas, dash: true,
-          visible: !isTargetTab, seriesIdx: sIdx, category: "measurement",
+          visible: measVisible, seriesIdx: sIdx, category: "measurement",
         });
         sIdx++;
 
@@ -3546,10 +3542,66 @@ export default function FrequencyPlot() {
         }
       }
 
-      // Normalize all mag series to dBr (0 = passband level)
+      // --- Snapshot overlays (per-band, drawn on top of live & ext curves) ---
+      const snaps = freqSnapshots(band.id);
+      // b141.104 (audit 4.24): a snapshot ends where its own grid ends (a
+      // gap, as on GD/Export) — it was continued by a flat line of its edge
+      // value.
+      const gapOutside = (a: (number | null)[]): (number | null)[] =>
+        a.map((v) => (v == null || !Number.isFinite(v) ? null : v));
+      for (const snap of snaps) {
+        const sameGrid = snap.freq.length === result.freq!.length
+          && snap.freq[0] === result.freq![0]
+          && snap.freq[snap.freq.length - 1] === result.freq![result.freq!.length - 1];
+        const interpolateArr = (srcArr: (number | null)[]): (number | null)[] => {
+          if (sameGrid) return gapOutside(srcArr);
+          return gapOutside(interpOnGrid(snap.freq, srcArr, result.freq!, { outside: "nan" }));
+        };
+        // b141.9: wrapped phase — shortest-arc interp (null gaps still propagate).
+        const interpolatePhaseArr = (srcArr: (number | null)[]): (number | null)[] => {
+          if (sameGrid) return gapOutside(srcArr);
+          return gapOutside(interpPhaseOnGrid(snap.freq, srcArr, result.freq!, { outside: "nan" }));
+        };
+
+        const snapMag = snap.mag.length > 0 ? interpolateArr(snap.mag) : null;
+        const snapPhase = snap.phase.length > 0 ? interpolatePhaseArr(snap.phase) : null;
+
+        // Magnitude series (only if captured with at least one finite point)
+        if (snapMag && snapMag.some((v) => v != null)) {
+          uSeries.push({
+            label: `${snap.label} dB`,
+            stroke: snap.color,
+            width: 2,
+            dash: [5, 3],
+            scale: "mag",
+            _alreadyNormalized: snap.alreadyNormalized === true,
+          } as uPlot.Series);
+          uData.push(snapMag);
+          legend.push({ label: snap.label, color: snap.color, dash: true, visible: true, seriesIdx: sIdx, category: "snapshot" });
+          sIdx++;
+        }
+
+        // Phase series (only if captured)
+        if (snapPhase && snapPhase.some((v) => v != null)) {
+          uSeries.push({
+            label: `${snap.label} \u00B0`,
+            stroke: snap.color,
+            width: 1.25,
+            dash: [2, 2],
+            scale: "phase",
+          });
+          uData.push(snapPhase);
+          legend.push({ label: `${snap.label} \u00B0`, color: snap.color, dash: true, visible: true, seriesIdx: sIdx, category: "snapshot" });
+          sIdx++;
+        }
+      }
+
+      // Normalize live mag series to dBr (0 = passband level); WYSIWYG
+      // snapshots captured from chart.data are already in dBr.
       if (zoomCenter !== 0) {
         for (let i = 0; i < uSeries.length; i++) {
-          if ((uSeries[i] as any).scale === "mag") {
+          const sr = uSeries[i] as any;
+          if (sr.scale === "mag" && !sr._alreadyNormalized) {
             uData[i] = uData[i].map((v) => v != null && isFinite(v) ? v - zoomCenter : v);
           }
         }
@@ -3559,7 +3611,6 @@ export default function FrequencyPlot() {
       if (gen !== renderGen) return;
       requestAnimationFrame(() => {
         if (gen !== renderGen || !containerRef) return;
-        lastFreqBandId = band.id;
         chartBandId = band.id;
         renderChart({
           freq: result.freq!,
@@ -3580,7 +3631,6 @@ export default function FrequencyPlot() {
     // b140.3.1.6: PEQ dots are band-mode-only — clear before rendering SUM.
     activePeqDots = null;
     const gen = ++renderGen;
-    lastFreqBandId = null;
     chartBandId = null;
     zoomCenter = 0;
     // 2026-09-05 audit: no JSON clone here — it minted fresh measurement
@@ -3606,6 +3656,43 @@ export default function FrequencyPlot() {
       const legend: LegendEntry[] = [];
       let sIdx = 1;
 
+      // Compute HF arrival reference delay so Σ phase stays readable at HF (a7)
+      const corrGdParts = bands.map((b, i) => {
+        const pb = result.perBandCorrected[i];
+        if (!pb) return null;
+        return {
+          mag: pb.mag,
+          phase: pb.phase,
+          sign: (b.inverted ? -1 : 1) as 1 | -1,
+          delay: b.alignmentDelay ?? 0,
+        };
+      });
+      const tgtGdParts = bands.map((b, i) => {
+        const pb = result.perBandTarget[i];
+        if (!pb) return null;
+        return {
+          mag: pb.mag,
+          phase: pb.phase,
+          sign: (b.inverted ? -1 : 1) as 1 | -1,
+          delay: result.targetDelayed ? (b.alignmentDelay ?? 0) : 0,
+        };
+      });
+      const highestHpHz = bands.reduce((mx, b) => {
+        if (!b.targetEnabled) return mx;
+        const hp = b.target.high_pass?.freq_hz ?? 0;
+        return hp > mx ? hp : mx;
+      }, 0);
+      const autoRefSec = result.correctedCoherent && corrGdParts.some(Boolean)
+        ? sumHfRefDelaySeconds(freq, corrGdParts, highestHpHz)
+        : result.targetDelayed && tgtGdParts.some(Boolean)
+          ? sumHfRefDelaySeconds(freq, tgtGdParts, highestHpHz)
+          : 0;
+      setSumAutoRefDelayMs(autoRefSec * 1000);
+      const refDelaySec = untrack(sumPhaseAutoRef)
+        ? autoRefSec
+        : untrack(sumPhaseManualRefMs) / 1000;
+      const tgtRefDelaySec = result.targetDelayed ? refDelaySec : 0;
+
       if (showTarget) {
         // Per-band target curves (visible:false by default — populate the
         // legend grid so each band has a Target cell to toggle on demand).
@@ -3628,8 +3715,8 @@ export default function FrequencyPlot() {
               label: `${bands[i].name} tgt °`, stroke: cf.targetPhase,
               width: 1, dash: [4, 4], scale: "phase",
             });
-            // b141.104 (audit 4.2): the band as it enters Σ — with its polarity.
-            uData.push(wrapPhase(polarityPhase(pb.phase, !!bands[i].inverted)));
+            const tgtBandDelay = result.targetDelayed ? (bands[i].alignmentDelay ?? 0) : 0;
+            uData.push(maskStopbandPhase(pb.mag, wrapPhase(phaseEnteringSum(freq, pb.phase, !!bands[i].inverted, tgtBandDelay - tgtRefDelaySec))));
             legend.push({
               label: `${bands[i].name} tgt °`, color: cf.targetPhase, dash: true,
               visible: false, seriesIdx: sIdx, category: "target",
@@ -3654,7 +3741,7 @@ export default function FrequencyPlot() {
               label: "Σ цель °", stroke: SUM_TARGET_PHASE_COLOR,
               width: 1.5, dash: [4, 4], scale: "phase",
             });
-            uData.push(wrapPhase(result.sumTargetPhase));
+            uData.push(wrapPhase(shiftPhaseByRefDelay(freq, result.sumTargetPhase, tgtRefDelaySec)));
             legend.push({
               label: "Σ цель °", color: SUM_TARGET_PHASE_COLOR, dash: true,
               visible: true, seriesIdx: sIdx, category: "target",
@@ -3681,7 +3768,7 @@ export default function FrequencyPlot() {
             label: "Σ corr °", stroke: SUM_CORRECTED_COLOR,
             width: 1.5, dash: [4, 4], scale: "phase",
           });
-          uData.push(wrapPhase(result.sumCorrectedPhase));
+          uData.push(wrapPhase(shiftPhaseByRefDelay(freq, result.sumCorrectedPhase, refDelaySec)));
           legend.push({
             label: "Σ corr °", color: SUM_CORRECTED_COLOR, dash: true,
             visible: true, seriesIdx: sIdx, category: "corrected",
@@ -3709,7 +3796,7 @@ export default function FrequencyPlot() {
           // toggled with its magnitude cell (pairing by the « °» suffix).
           if (showPhase && result.correctedCoherent) {
             uSeries.push({ label: `${bands[i].name} corr+XO °`, stroke: cf.correctedPhase, width: 1, dash: [4, 4], scale: "phase" });
-            uData.push(wrapPhase(phaseEnteringSum(freq, pb.phase, !!bands[i].inverted, bands[i].alignmentDelay ?? 0)));
+            uData.push(maskStopbandPhase(pb.mag, wrapPhase(phaseEnteringSum(freq, pb.phase, !!bands[i].inverted, (bands[i].alignmentDelay ?? 0) - refDelaySec))));
             legend.push({ label: `${bands[i].name} corr+XO °`, color: cf.correctedPhase, dash: true, visible: false, seriesIdx: sIdx, category: "corrected" });
             sIdx++;
           }
@@ -3743,7 +3830,7 @@ export default function FrequencyPlot() {
           sIdx++;
           if (showPhase && result.correctedCoherent) {
             uSeries.push({ label: `${bands[i].name} FIR °`, stroke: cf.correctedPhase, width: 1, dash: [2, 3], scale: "phase" });
-            uData.push(wrapPhase(phaseEnteringSum(freq, fp.phase, fp.sign < 0, fp.delay)));
+            uData.push(maskStopbandPhase(fp.mag, wrapPhase(phaseEnteringSum(freq, fp.phase, fp.sign < 0, fp.delay - refDelaySec))));
             legend.push({ label: `${bands[i].name} FIR °`, color: cf.correctedPhase, dash: true, visible: false, seriesIdx: sIdx, category: "corrfir" });
             sIdx++;
           }
@@ -3756,10 +3843,49 @@ export default function FrequencyPlot() {
           sIdx++;
           if (showPhase) {
             uSeries.push({ label: "Σ corr FIR °", stroke: SUM_CORRECTED_COLOR, width: 1, dash: [2, 3], scale: "phase" });
-            uData.push(wrapPhase(firSum.phase));
+            uData.push(wrapPhase(shiftPhaseByRefDelay(freq, firSum.phase, refDelaySec)));
             legend.push({ label: "Σ corr FIR °", color: SUM_CORRECTED_COLOR, dash: true, visible: false, seriesIdx: sIdx, category: "corrfir" });
             sIdx++;
           }
+        }
+      }
+
+      // b142: per-band protective (subsonic) and nested crossover overlay curves
+      // on Σ SPL, toggled live via checkboxes in .cursor-readout.
+      const showSubOverlay = untrack(sumShowSubsonic);
+      const showNestOverlay = untrack(sumShowNested);
+      for (let i = 0; i < bands.length; i++) {
+        const b = bands[i];
+        if (!b.targetEnabled) continue;
+        const refLvl = b.target.reference_level_db ?? 0;
+        if (hasActiveSubsonicProtect(b.target.high_pass)) {
+          const subHz = b.target.high_pass!.freq_hz / 8;
+          const subMag = subsonicMagDb(freq, subHz).map((v) => v + refLvl);
+          uSeries.push({
+            label: `${b.name} sub ${Math.round(subHz)} Hz`,
+            stroke: b.color,
+            width: 1.75,
+            dash: [2, 3],
+            scale: "mag",
+            show: showSubOverlay,
+            _sumOverlay: "subsonic",
+          } as uPlot.Series);
+          uData.push(subMag);
+          sIdx++;
+        }
+        const nestedOv = bandNestedOverlayMagDb(freq, b.target.high_pass, b.target.low_pass, refLvl);
+        if (nestedOv) {
+          uSeries.push({
+            label: `${b.name} nested (${nestedOv.summary})`,
+            stroke: b.color,
+            width: 1.75,
+            dash: [7, 3, 2, 3],
+            scale: "mag",
+            show: showNestOverlay,
+            _sumOverlay: "nested",
+          } as uPlot.Series);
+          uData.push(nestedOv.mag);
+          sIdx++;
         }
       }
 
@@ -3913,11 +4039,9 @@ export default function FrequencyPlot() {
     field?.select();
   }
 
-  // Double-click on chart → add PEQ band at cursor frequency (align tab only)
+  // Double-click on band SPL chart → add PEQ band at cursor frequency
   function handlePeqDblClick(e: MouseEvent) {
-    if (activeTab() !== "target") return;
-    // Don't interfere with crossover dblclick in SUM mode
-    if (isSum()) return;
+    if (plotTab() !== "freq" || isSum()) return;
     const bd = activeBand();
     if (!bd || !chart) return;
 
@@ -4124,6 +4248,7 @@ export default function FrequencyPlot() {
     window.removeEventListener("mouseup", handlePeqDragUp);
     try { if (chart) chart.destroy(); } catch (_) {}
     chart = undefined;
+    chartBandId = null;
   });
 
   // b141.11: Export-вкладка скрыта в режиме «Сумма» — если SUM включили,
@@ -4135,80 +4260,207 @@ export default function FrequencyPlot() {
   return (
     <div class="plot-wrapper">
       <div class="plot-tabs-strip">
-        <button class={`plot-tab ${plotTab() === "freq" ? "active" : ""}`} onClick={() => setPlotTab("freq")} title={L("АЧХ + фаза (магнитуда и фаза по частоте)", "Magnitude + phase vs frequency")}>SPL</button>
-        <button class={`plot-tab ${plotTab() === "ir" ? "active" : ""}`} onClick={() => setPlotTab("ir")} title={L("Импульсная и переходная характеристика", "Impulse and step response")}>IR/Step</button>
-        <button class={`plot-tab ${plotTab() === "gd" ? "active" : ""}`} onClick={() => setPlotTab("gd")} title={L("Групповая задержка (мс)", "Group delay (ms)")}>GD</button>
+        <button class={`plot-tab ${plotTab() === "freq" ? "active" : ""}`} onClick={() => setPlotTab("freq")} title={L("АЧХ + фаза (магнитуда и фаза по частоте)", "Magnitude + phase vs frequency")}>{L("АЧХ", "SPL")}</button>
+        <button class={`plot-tab ${plotTab() === "ir" ? "active" : ""}`} onClick={() => setPlotTab("ir")} title={L("Импульсная и переходная характеристика", "Impulse and step response")}>{L("Импульс", "IR/Step")}</button>
+        <button class={`plot-tab ${plotTab() === "gd" ? "active" : ""}`} onClick={() => setPlotTab("gd")} title={L("Групповая задержка (мс)", "Group delay (ms)")}>{L("ГВЗ", "GD")}</button>
         {/* b141.11: экспорт по-полосный — в режиме «Сумма» вкладка скрыта */}
         <Show when={!isSum()}>
-          <button class={`plot-tab ${plotTab() === "export" ? "active" : ""}`} onClick={() => setPlotTab("export")} title={L("Предпросмотр модели и FIR + экспорт WAV", "Model and FIR preview + WAV export")}>Export</button>
+          <button class={`plot-tab ${plotTab() === "export" ? "active" : ""}`} onClick={() => setPlotTab("export")} title={L("Предпросмотр модели и FIR + экспорт WAV", "Model and FIR preview + WAV export")}>{L("Экспорт", "Export")}</button>
         </Show>
       </div>
       <div class="cursor-readout">
         <div class="readout-curves-area">
           <span class="readout-item">
-            <span class="readout-label">{plotTab() === "ir" ? "Time:" : "Freq:"}</span>
+            <span class="readout-label">{plotTab() === "ir" ? L("Время:", "Time:") : L("Частота:", "Freq:")}</span>
             <span class="readout-value">{cursorFreq()}</span>
           </span>
-          {/* Per-curve values at cursor — colored by curve */}
-          <For each={cursorValues().slice(0, 12)}>
+          {/* Per-curve values at cursor — colored by curve (stable DOM via <Index>) */}
+          <Index each={cursorValues().slice(0, 12)}>
             {(cv) => (
               <span class="readout-item readout-curve-val">
-                <span class="readout-curve-dot" style={{ background: cv.color }} />
-                <span class="readout-value" style={{ color: cv.color }}>{cv.value}</span>
+                <span class="readout-curve-dot" style={{ background: cv().color }} />
+                <span class="readout-value" style={{ color: cv().color }}>{cv().value}</span>
               </span>
             )}
-          </For>
+          </Index>
           <Show when={cursorValues().length > 12}>
             <span class="readout-item readout-curve-val" title={L("Показаны первые 12 кривых", "First 12 curves shown")}>
               <span class="readout-value">+{cursorValues().length - 12}</span>
             </span>
           </Show>
-          <Show when={cursorValues().length === 0}>
+          <Show when={cursorValues().length === 0 && (plotTab() === "freq" || plotTab() === "export")}>
             <span class="readout-item">
-              <span class="readout-label">SPL:</span>
+              <span class="readout-label">{L("АЧХ:", "SPL:")}</span>
               <span class="readout-value">{cursorSPL()}</span>
             </span>
             <span class="readout-item">
-              <span class="readout-label">Phase:</span>
+              <span class="readout-label">{L("Фаза:", "Phase:")}</span>
               <span class="readout-value">{cursorPhase()}</span>
             </span>
           </Show>
         </div>
-        {/* Snapshot SNAP/CLR buttons (band mode only) */}
-        <Show when={!isSum()}>
-          <span class="readout-sep" />
-          <button class="tb-btn" onClick={takeSnapshot} title={L("Снимок текущей кривой для сравнения", "Snapshot the current curve for comparison")}>SNAP</button>
+
+        {/* Σ SPL+Phase display reference time t₀ + protective/nested filter curve checkboxes (b142) */}
+        <Show when={isSum() && plotTab() === "freq"}>
           {(() => {
-            const b = activeBand();
-            const tab = plotTab();
-            const freqSnaps = b ? freqSnapshots(b.id) : [];
-            const otherSnaps = b ? plotSnapshots(b.id, tab) : [];
-            const snaps = tab === "freq" ? freqSnaps : otherSnaps;
+            const shownMs = () => (sumPhaseAutoRef() ? sumAutoRefDelayMs() : sumPhaseManualRefMs());
+            const refTip = () => L(
+              "Опорное время фазы на графике Σ (мс). В режиме «Авто» вычитает задержку прихода ВЧ, чтобы фаза не скручивалась на высоких частотах. Задержки полос и экспорт WAV не меняются.",
+              "Phase reference time t₀ on the Σ plot (ms). In “Auto” mode it removes the HF arrival delay so phase does not wrap rapidly across high frequencies. Band delays and WAV exports are unchanged.",
+            );
+            const subBands = () => appState.bands.filter((b) => b.targetEnabled && hasActiveSubsonicProtect(b.target.high_pass));
+            const nestBands = () => appState.bands.filter((b) =>
+              b.targetEnabled && (
+                (b.target.high_pass?.linear_phase && (b.target.high_pass.nested?.length ?? 0) > 0)
+                || (b.target.low_pass?.linear_phase && (b.target.low_pass.nested?.length ?? 0) > 0)
+              ),
+            );
+            const subTip = () => subBands().length > 0
+              ? L(
+                  `Показать на графике Σ кривые защитных инфразвуковых фильтров (Butterworth 48 дБ/окт): ${subBands().map((b) => `${b.name} (${Math.round(b.target.high_pass!.freq_hz / 8)} Гц)`).join(", ")}. Включение/отключение самой защиты — чекбокс «Защита» в карточках разделов Gaussian ниже.`,
+                  `Show subsonic protective filter curves (Butterworth 48 dB/oct) on the Σ plot: ${subBands().map((b) => `${b.name} (${Math.round(b.target.high_pass!.freq_hz / 8)} Hz)`).join(", ")}. Enable/disable protection via the “Sub” checkbox in Gaussian crossover cards below.`,
+                )
+              : L(
+                  "Нет активных защитных фильтров. Защита доступна для разделов и ФВЧ типа Gaussian с частотой выше 40 Гц (чекбокс «Защита» в карточках разделов ниже).",
+                  "No active protective filters. Subsonic protection is available on Gaussian HP/crossovers above 40 Hz (“Sub” checkbox in crossover cards below).",
+                );
+            const nestTip = () => nestBands().length > 0
+              ? L(
+                  `Показать на графике Σ кривые дополнительных вложенных секций полос: ${nestBands().map((b) => b.name).join(", ")}. Включение/отключение режима — чекбокс «Вложенные» слева в таблице Σ ниже.`,
+                  `Show nested crossover filter curves on the Σ plot: ${nestBands().map((b) => b.name).join(", ")}. Toggle the mode via the “Nested” checkbox in the Σ strip header below.`,
+                )
+              : L(
+                  "Нет активных вложенных секций. Включите чекбокс «Вложенные» слева в таблице Σ ниже (нужна цепочка минимум из двух связанных линейно-фазовых разделов Linkwitz-Riley или Gaussian).",
+                  "No active nested sections. Enable “Nested” in the Σ strip header below (requires ≥ 2 linked Lin-φ Linkwitz-Riley or Gaussian crossovers).",
+                );
             return (
               <>
-                {snaps.length > 0 && (
-                  <button class="tb-btn" onClick={clearSnapshots} title={L("Удалить все снимки", "Delete all snapshots")}>CLR</button>
-                )}
-                {snaps.length > 0 && (
-                  <span style={{ "font-size": "var(--fs-xs)", "color": "#8b8b96", "margin-left": "var(--space-xs)" }}>
-                    {snaps.map(s => (
-                      <span style={{ color: s.color, "margin-right": "var(--space-sm)" }}>{"\u2588"} {s.label}</span>
-                    ))}
+                <div class="sum-overlay-toggles">
+                  <span class="readout-sep" />
+                  <span
+                    class="fb-checkbox"
+                    style={{ opacity: subBands().length > 0 ? 1 : 0.45, cursor: subBands().length > 0 ? "pointer" : "default" }}
+                    title={subTip()}
+                    role="checkbox"
+                    tabIndex={0}
+                    aria-checked={sumShowSubsonic() && subBands().length > 0}
+                    aria-disabled={subBands().length === 0}
+                    aria-label={L("Показать защитные фильтры на графике Σ", "Show protective filters on Σ plot")}
+                    onKeyDown={(e) => { if ((e.key === " " || e.key === "Enter") && subBands().length > 0) { e.preventDefault(); toggleSumOverlay("subsonic"); } }}
+                    onClick={() => { if (subBands().length > 0) toggleSumOverlay("subsonic"); }}
+                  >
+                    <span class={`fb-check-box ${sumShowSubsonic() && subBands().length > 0 ? "checked" : ""}`} />
+                    <span class="fb-check-label">
+                      {L("Защитные", "Subsonic")}{subBands().length > 0 ? ` (${subBands().length})` : ""}
+                    </span>
                   </span>
-                )}
+                  <span
+                    class="fb-checkbox"
+                    style={{ opacity: nestBands().length > 0 ? 1 : 0.45, cursor: nestBands().length > 0 ? "pointer" : "default" }}
+                    title={nestTip()}
+                    role="checkbox"
+                    tabIndex={0}
+                    aria-checked={sumShowNested() && nestBands().length > 0}
+                    aria-disabled={nestBands().length === 0}
+                    aria-label={L("Показать вложенные фильтры на графике Σ", "Show nested filters on Σ plot")}
+                    onKeyDown={(e) => { if ((e.key === " " || e.key === "Enter") && nestBands().length > 0) { e.preventDefault(); toggleSumOverlay("nested"); } }}
+                    onClick={() => { if (nestBands().length > 0) toggleSumOverlay("nested"); }}
+                  >
+                    <span class={`fb-check-box ${sumShowNested() && nestBands().length > 0 ? "checked" : ""}`} />
+                    <span class="fb-check-label">
+                      {L("Вложенные", "Nested")}{nestBands().length > 0 ? ` (${nestBands().length})` : ""}
+                    </span>
+                  </span>
+                </div>
+                <div class="sum-phase-ref" title={refTip()}>
+                  <span class="readout-sep" />
+                  <span class="readout-label">{L("Фаза t₀:", "Phase t₀:")}</span>
+                  <button
+                    type="button"
+                    class={`tb-btn tb-btn-xs ${sumPhaseAutoRef() ? "active" : ""}`}
+                    aria-pressed={sumPhaseAutoRef()}
+                    onClick={() => {
+                      if (sumPhaseAutoRef()) {
+                        setSumPhaseManualRefMs(0);
+                        setSumPhaseAutoRef(false);
+                      } else {
+                        setSumPhaseAutoRef(true);
+                      }
+                    }}
+                  >{L("Авто", "Auto")}</button>
+                  <input
+                    type="number"
+                    class="delay-input sum-phase-ref-input"
+                    step={0.01}
+                    aria-label={L("Опорное время фазы на графике Σ, мс", "Σ plot phase reference time, ms")}
+                    value={shownMs().toFixed(2)}
+                    onChange={(e) => {
+                      const v = parseFloat(e.currentTarget.value);
+                      if (Number.isFinite(v)) {
+                        const clamped = Math.max(-100, Math.min(100, Math.round(v * 100) / 100));
+                        setSumPhaseManualRefMs(clamped);
+                        setSumPhaseAutoRef(false);
+                        e.currentTarget.value = clamped.toFixed(2);
+                      } else {
+                        e.currentTarget.value = shownMs().toFixed(2);
+                      }
+                    }}
+                    ref={(el) => {
+                      let draft: number | null = null;
+                      attachFieldWheel(el, {
+                        onSteps: (steps, coarse) => {
+                          const base = draft ?? shownMs();
+                          draft = Math.max(-100, Math.min(100, Math.round((base + steps * 0.01 * (coarse ? 10 : 1)) * 100) / 100));
+                          el.value = draft.toFixed(2);
+                          setSumPhaseManualRefMs(draft);
+                          setSumPhaseAutoRef(false);
+                        },
+                        onEnd: () => { draft = null; },
+                      });
+                    }}
+                  />
+                  <span class="readout-label">{L("мс", "ms")}</span>
+                </div>
               </>
             );
           })()}
         </Show>
-        {/* IR/Step dB/Lin toggle */}
+
+        {/* SPL smoothing — only on band SPL tab where smoothing actually applies */}
+        <Show when={!isSum() && activeBand() && plotTab() === "freq"}>
+          {(() => {
+            const b = () => activeBand()!;
+            const s = () => b().settings;
+            return (
+              <>
+                <span class="readout-sep" />
+                <span class="readout-label">{L("Сглаж.", "Smooth")}</span>
+                <select
+                  class="tb-select tb-select-xs"
+                  value={s()?.smoothing ?? "off"}
+                  onChange={(e) => setBandSmoothing(b().id, e.currentTarget.value as SmoothingMode)}
+                  title={L("Сглаживание АЧХ на вкладке SPL", "SPL display smoothing")}
+                >
+                  <option value="off">{L("Выкл", "Off")}</option>
+                  <option value="1/3">1/3</option>
+                  <option value="1/6">1/6</option>
+                  <option value="1/12">1/12</option>
+                  <option value="1/24">1/24</option>
+                  <option value="var">{L("Перем.", "Var")}</option>
+                </select>
+              </>
+            );
+          })()}
+        </Show>
+
+        {/* IR/Step dB/Lin + Σ view toggles */}
         <Show when={plotTab() === "ir"}>
           <span class="readout-sep" />
           <button class={`tb-btn tb-btn-xs ${irDbMode() ? "active" : ""}`} onClick={() => {
             // b141.104 (audit 4.16): the Y scale belongs to the mode (% vs dB) —
             // refit for the new one; the zoom history is in the old unit.
             setIrDbMode(!irDbMode()); zoomStacks["ir"] = []; irToggleRedrawAutoY();
-          }}>{irDbMode() ? "dB" : "Lin"}</button>
-          {/* b141.146: was the «VIEW» row of the Σ matrix */}
+          }}>{irDbMode() ? L("дБ", "dB") : L("Лин", "Lin")}</button>
           <Show when={isSum()}>
             <button
               class={`tb-btn tb-btn-xs ${legendEntries.some(e => e.label.endsWith(" IR") && e.visible) ? "active" : ""}`}
@@ -4220,218 +4472,55 @@ export default function FrequencyPlot() {
               title={L("Показать/скрыть переходные характеристики", "Show/hide step responses")}
               onClick={() => toggleAllIrOrStep("Step")}
             >Step</button>
+            {(() => {
+              const sumZone = () => preRingZoneMs(appState.bands as BandState[]);
+              const zoneTitle = () => sumZone() != null
+                ? L(`Зона предзвона: ${sumZone()!.toFixed(2)} мс — 2 периода нижнего линейно-фазового раздела`,
+                    `Pre-ring zone: ${sumZone()!.toFixed(2)} ms — 2 periods of the lowest linear-phase crossover`)
+                : L("Нет линейно-фазовых разделов — предзвон не ожидается", "No linear-phase crossovers — no pre-ringing expected");
+              return (
+                <button
+                  class={`tb-btn tb-btn-xs ${irShowMasking() && sumZone() != null ? "active" : ""}`}
+                  disabled={sumZone() == null}
+                  title={zoneTitle()}
+                  onClick={() => { setIrShowMasking(!irShowMasking()); irToggleRedraw(); }}
+                >{L("Предзвон", "Pre-ring")}</button>
+              );
+            })()}
           </Show>
         </Show>
 
-        {/* Compact controls for active band (b126) — replaces bottom panel */}
+        {/* Snapshot SNAP/CLR buttons (band mode only — fixed slot, no sprawling tags) */}
         <Show when={!isSum() && activeBand()}>
           {(() => {
-            const b = () => activeBand()!;
-            const s = () => b().settings;
-            const m = () => b().measurement;
-
-            async function handleToggleDelay() {
-              if (!m()?.phase || !s()) return;
-              if (s()?.delay_removed) {
-                restoreBandDelay(b().id);
-              } else {
-                // b141.66 (audit stage 2 B3): read the band ONCE before the
-                // await — b() is the ACTIVE band, and switching bands while
-                // the command ran wrote band A's result into band B.
-                const id = b().id;
-                const meas = m()!;
-                const origPhase = s()?.originalPhase ?? meas.phase!;
-                try {
-                  const [newPhase, delay, distance] = await invoke<[number[], number, number]>(
-                    "remove_measurement_delay",
-                    { freq: meas.freq, magnitude: meas.magnitude, phase: origPhase, sampleRate: meas.sample_rate }
-                  );
-                  setBandDelayInfo(id, delay, distance);
-                  markBandDelayRemoved(id, newPhase);
-                } catch (e) {
-                  console.error("[delay] remove failed:", e);
-                  showToast(L(`Не удалось снять задержку: ${e}`, `Could not remove delay: ${e}`), "warn");
-                }
-              }
-            }
-
+            const hasSnaps = () => {
+              const b = activeBand();
+              if (!b) return false;
+              const tab = plotTab();
+              return (tab === "freq" ? freqSnapshots(b.id) : plotSnapshots(b.id, tab)).length > 0;
+            };
             return (
-              <>
-                {/* Import + Merge — SPL tab only */}
-                <Show when={plotTab() === "freq"}>
-                  <span class="readout-sep" />
-                  <button class="tb-btn tb-btn-xs primary" onClick={handleImportMeasurement} title={L("Импортировать файл измерения", "Import a measurement file")}>{L("Импорт", "Import")}</button>
-                  <button class="tb-btn tb-btn-xs" onClick={() => setShowMergeDialog(true)} title={L("Слияние NF + FF", "Merge NF + FF")}>{L("Слияние", "Merge")}</button>
-                </Show>
-
-                {/* Smooth — all tabs except Export */}
-                <Show when={plotTab() !== "export"}>
-                  <span class="readout-sep" />
-                  <span class="readout-label">{L("Сглаж.", "Smooth")}</span>
-                  <select
-                    class="tb-select tb-select-xs"
-                    value={s()?.smoothing ?? "off"}
-                    onChange={(e) => setBandSmoothing(b().id, e.currentTarget.value as SmoothingMode)}
-                    title={L("Сглаживание", "Smoothing")}
-                  >
-                    <option value="off">{L("Выкл", "Off")}</option>
-                    <option value="1/3">1/3</option>
-                    <option value="1/6">1/6</option>
-                    <option value="1/12">1/12</option>
-                    <option value="1/24">1/24</option>
-                    <option value="var">{L("Перем.", "Var")}</option>
-                  </select>
-                </Show>
-
-                {/* Delay toggle — all tabs except Export, only if phase available */}
-                <Show when={plotTab() !== "export" && m()?.phase}>
-                  <span class="readout-sep" />
-                  <span class="readout-label">{L("Задержка", "Delay")}</span>
-                  <label class="tb-inline-label" title={L("Компенсировать задержку распространения", "Compensate propagation delay")}>
-                    <input
-                      type="checkbox"
-                      checked={s()?.delay_removed ?? false}
-                      // After the async toggle the box shows the store's truth
-                      // (on failure it stayed ticked although nothing changed).
-                      onChange={(e) => {
-                        const el = e.currentTarget;
-                        void handleToggleDelay().finally(() => { el.checked = s()?.delay_removed ?? false; });
-                      }}
-                    />
-                    <span>{((s()?.delay_seconds ?? 0) * 1000).toFixed(2)} ms</span>
-                  </label>
-                </Show>
-
-              </>
+              <div class="readout-actions">
+                <span class="readout-sep" />
+                <button
+                  type="button"
+                  class="tb-btn tb-btn-xs"
+                  onClick={takeSnapshot}
+                  title={L("Снимок видимых кривых для сравнения", "Snapshot visible curves for comparison")}
+                >{L("Снимок", "Snap")}</button>
+                <button
+                  type="button"
+                  class="tb-btn tb-btn-xs"
+                  disabled={!hasSnaps()}
+                  onClick={clearSnapshots}
+                  title={L("Удалить все снимки на этой вкладке", "Delete all snapshots on this tab")}
+                >{L("Сброс", "Clear")}</button>
+              </div>
             );
           })()}
         </Show>
-
       </div>
 
-      {/* Merge dialog — wired to toolbar button (b126) */}
-      <Show when={showMergeDialog()}>
-        <MergeDialog
-          onClose={() => setShowMergeDialog(false)}
-          onMerge={(measurement, source) => {
-            handleMergeComplete(measurement, source);
-            setShowMergeDialog(false);
-          }}
-        />
-      </Show>
-
-      {/* Unified visibility matrix — above plot, all modes */}
-      {/* SUM matrix is shared across all tabs — shown below via legendEntries */}
-      <Show when={plotTab() === "ir" && !isSum() && legendEntries.length > 0}>
-        {/* Band IR/Step matrix — uses legendEntries from renderIrStepChart */}
-        <div class="sum-vis-table">
-          {(() => {
-            const categories: ("measurement" | "target" | "corrected")[] = ["measurement", "target", "corrected"];
-            const catLabels: Record<string, string> = { measurement: "MEAS", target: "TARGET", corrected: "CORR" };
-            return (
-              <table>
-                <thead><tr>
-                  <th class="sum-corner" />
-                  <th style={{ color: irColors().measIr, cursor: "pointer" }} onClick={() => toggleAllIrOrStep("IR")}>IR</th>
-                  <th style={{ color: irColors().measStep, cursor: "pointer" }} onClick={() => toggleAllIrOrStep("Step")}>Step</th>
-                </tr></thead>
-                <tbody>
-                  <For each={categories}>
-                    {(cat) => {
-                      const irE = () => legendEntries.find(e => e.category === cat && e.label.endsWith(" IR"));
-                      const stE = () => legendEntries.find(e => e.category === cat && e.label.endsWith(" Step"));
-                      return (
-                        <Show when={irE() || stE()}>
-                          <tr>
-                            <td class={`sum-row-header ${(irE()?.visible || stE()?.visible) ? "" : "cat-off"}`} onClick={() => toggleCategory(cat)}>{catLabels[cat]}</td>
-                            <td class="sum-cell">
-                              <Show when={irE()}>{(e) => {
-                                const idx = () => legendEntries.findIndex(le => le.seriesIdx === e().seriesIdx);
-                                return (
-                                  <button class={`legend-item ${e().visible ? "" : "legend-off"}`} onClick={() => { const i = idx(); if (i >= 0) toggleLegendEntry(i); }}>
-                                    <span class={`legend-swatch ${e().dash ? "legend-swatch-dash" : ""}`} style={{ "background-color": e().dash ? "transparent" : e().color, "border-color": e().color }} />
-                                  </button>
-                                );
-                              }}</Show>
-                            </td>
-                            <td class="sum-cell">
-                              <Show when={stE()}>{(e) => {
-                                const idx = () => legendEntries.findIndex(le => le.seriesIdx === e().seriesIdx);
-                                return (
-                                  <button class={`legend-item ${e().visible ? "" : "legend-off"}`} onClick={() => { const i = idx(); if (i >= 0) toggleLegendEntry(i); }}>
-                                    <span class={`legend-swatch ${e().dash ? "legend-swatch-dash" : ""}`} style={{ "background-color": e().dash ? "transparent" : e().color, "border-color": e().color }} />
-                                  </button>
-                                );
-                              }}</Show>
-                            </td>
-                          </tr>
-                        </Show>
-                      );
-                    }}
-                  </For>
-                  <tr>
-                    {(() => {
-                      // b141.104 (audit 4.8): the zone the chart draws — this
-                      // band's own linear-phase crossovers, and only when a
-                      // target / corrected impulse is there to ring. The
-                      // whole project's zone kept the button live on a
-                      // min-phase band that drew nothing.
-                      const zone = () => {
-                        const b = activeBand();
-                        if (!b || !legendEntries.some((e) => e.category === "target" || e.category === "corrected")) return null;
-                        return preRingZoneMs([b] as BandState[]);
-                      };
-                      const zoneTitle = () => zone() != null
-                        ? L(`Зона предзвона: ${zone()!.toFixed(2)} ms — 2 периода нижнего linear-phase кроссовера`,
-                            `Pre-ring zone: ${zone()!.toFixed(2)} ms — 2 periods of the lowest linear-phase crossover`)
-                        : L("Нет linear-phase кроссоверов — предзвон не ожидается", "No linear-phase crossovers — no pre-ringing expected");
-                      return (
-                        <>
-                          <td class="sum-row-header" title={zoneTitle()} onClick={() => { if (zone() == null) return; setIrShowMasking(!irShowMasking()); irToggleRedraw(); }}>ZONES</td>
-                          <td class="sum-cell" colspan="2">
-                            <button class={`legend-item ${irShowMasking() && zone() != null ? "" : "legend-off"}`} disabled={zone() == null} title={zoneTitle()} onClick={() => { setIrShowMasking(!irShowMasking()); irToggleRedraw(); }}>
-                              <span class="legend-swatch" style={{ "background-color": irShowMasking() && zone() != null ? "rgba(34,197,94,0.5)" : "transparent", "border-color": "rgba(34,197,94,0.5)" }} />
-                              <span class="legend-text" style={{ "font-size": "var(--fs-xs)" }}>Pre-ringing</span>
-                            </button>
-                          </td>
-                        </>
-                      );
-                    })()}
-                  </tr>
-                </tbody>
-              </table>
-            );
-          })()}
-        </div>
-      </Show>
-      <Show when={plotTab() === "gd"}>
-        {/* GD legend — meas/target/corr */}
-        <div class="sum-vis-table">
-          <table>
-            <thead><tr>
-              <th class="sum-corner" />
-              <th style={{ color: gdColors().meas }}>ms</th>
-            </tr></thead>
-            <tbody>
-              {[
-                { label: "MEAS", sig: showGdMeas, set: setShowGdMeas, color: () => gdColors().meas },
-                { label: "TARGET", sig: showGdTarget, set: setShowGdTarget, color: () => gdColors().target },
-                { label: "CORR", sig: showGdCorr, set: setShowGdCorr, color: () => gdColors().corr },
-              ].map(row => (
-                <tr>
-                  <td class="sum-row-header" onClick={() => { row.set(!row.sig()); gdToggleRedraw(); }}>{row.label}</td>
-                  <td class="sum-cell">
-                    <button class={`legend-item ${row.sig() ? "" : "legend-off"}`} onClick={() => { row.set(!row.sig()); gdToggleRedraw(); }}>
-                      {/* b141.11: TARGET is drawn dashed on the chart — legend mirrors it */}
-                      <span class={`legend-swatch ${row.label === "TARGET" ? "legend-swatch-dash" : ""}`} style={{ "background-color": row.sig() ? row.color() : "transparent", "border-color": row.color() }} />
-                    </button>
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      </Show>
       <Show when={plotTab() === "export"}>
         {/* Export controls — SR / Taps / Window (always visible on Export tab) */}
         <div class="export-controls-row" style={{
@@ -4440,7 +4529,7 @@ export default function FrequencyPlot() {
           "border-bottom": "1px solid var(--border)",
           "font-family": "var(--mono)", "font-size": "var(--fs-base)",
         }}>
-          <span class="readout-label">SR</span>
+          <span class="readout-label">{L("Частота", "SR")}</span>
           <select
             class="tb-select tb-select-xs"
             value={exportSampleRate()}
@@ -4451,7 +4540,7 @@ export default function FrequencyPlot() {
               <option value={sr}>{sr >= 1000 ? (sr / 1000) + "k" : sr}</option>
             ))}
           </select>
-          <span class="readout-label">Taps</span>
+          <span class="readout-label">{L("Отсчёты", "Taps")}</span>
           <select
             class="tb-select tb-select-xs"
             value={exportTaps()}
@@ -4462,7 +4551,7 @@ export default function FrequencyPlot() {
               <option value={t}>{t >= 1024 ? (t / 1024) + "K" : t}</option>
             ))}
           </select>
-          <span class="readout-label" style={{ opacity: windowIsInert() ? 0.45 : 1 }}>Win</span>
+          <span class="readout-label" style={{ opacity: windowIsInert() ? 0.45 : 1 }}>{L("Окно", "Win")}</span>
           <select
             class="tb-select tb-select-xs"
             value={exportWindow()}
@@ -4475,34 +4564,7 @@ export default function FrequencyPlot() {
               : L("Оконная функция. Заметна при коротких Taps и на резких переходах таргета: агрессивное окно укорачивает предзвон, но увеличивает отклонение от таргета.",
                 "Window function. Noticeable at short taps and sharp target transitions: an aggressive window shortens pre-ringing but raises the deviation from the target.")}
           >
-            <optgroup label="Basic">
-              <option value="Rectangular">Rectangular</option>
-              <option value="Bartlett">Bartlett</option>
-              <option value="Hann">Hann</option>
-              <option value="Hamming">Hamming</option>
-              <option value="Blackman">Blackman</option>
-            </optgroup>
-            <optgroup label="Blackman-Harris">
-              <option value="ExactBlackman">Exact Blackman</option>
-              <option value="BlackmanHarris">Blackman-Harris</option>
-              <option value="Nuttall3">Nuttall 3-term</option>
-              <option value="Nuttall4">Nuttall 4-term</option>
-              <option value="FlatTop">Flat Top</option>
-            </optgroup>
-            <optgroup label="Parametric">
-              <option value="Kaiser">Kaiser (β=10)</option>
-              <option value="DolphChebyshev">Dolph-Chebyshev</option>
-              <option value="Gaussian">Gaussian (σ=2.5)</option>
-              <option value="Tukey">Tukey (α=0.5)</option>
-            </optgroup>
-            <optgroup label="Special">
-              <option value="Lanczos">Lanczos</option>
-              <option value="Poisson">Poisson</option>
-              <option value="HannPoisson">Hann-Poisson</option>
-              <option value="Bohman">Bohman</option>
-              <option value="Cauchy">Cauchy</option>
-              <option value="Riesz">Riesz</option>
-            </optgroup>
+            <FirWindowOptions />
           </select>
           <Show when={windowIsInert()}>
             <span
@@ -4512,16 +4574,19 @@ export default function FrequencyPlot() {
               {L("не применяется", "not applied")}
             </span>
           </Show>
-          {/* b141.100: the band's polarity (same flag as its NOR/INV button);
-              the WAV is written with it, the preview shows it. */}
-          <span class="fb-checkbox" style={{ "margin-left": "var(--space-md)", opacity: activeBand() ? 1 : 0.45 }}
-            title={L("Инверсия полярности полосы (то же, что кнопка NOR/INV у полосы). Записывается в WAV, к имени файла добавляется _INV; фаза на графике сдвигается на 180°, в Σ полоса суммируется инвертированной.",
-              "Invert band polarity (same as the band's NOR/INV button). Written to the WAV, _INV is added to the file name; plot phase shifts by 180°, the band enters Σ inverted.")}
-            onClick={() => { const b = activeBand(); if (b) toggleBandInverted(b.id); }}>
-            <span class={`fb-check-box ${activeBand()?.inverted ? "checked" : ""}`} />
-            <span class="fb-check-label">INV</span>
-          </span>
+          <button
+            type="button"
+            class="tb-btn tb-btn-sm"
+            onClick={openFirSettings}
+            title={L("Открыть все настройки FIR и контроля (WLS, макс. подъём, шумовой порог, пик SPL)", "Open full FIR and monitoring settings (WLS, max boost, noise floor, peak SPL)")}
+          >{L("Параметры FIR…", "FIR settings…")}</button>
           <div style={{ "margin-left": "auto", display: "flex", "align-items": "center", gap: "var(--space-sm)" }}>
+            <Show when={activeBand()?.inverted}>
+              <span
+                class="export-inv-badge"
+                title={L("Полоса инвертирована (NOR/INV в блоке «Цель»). WAV будет записан в противофазе с суффиксом _INV.", "Band polarity is inverted (NOR/INV in Target). WAV will be written inverted with _INV suffix.")}
+              >INV</span>
+            </Show>
             <Show when={exportWavError()}>
               <span style={{ color: STATUS_BAD, "font-size": "var(--fs-sm)" }}>{exportWavError()}</span>
             </Show>
@@ -4529,137 +4594,496 @@ export default function FrequencyPlot() {
               class="tb-btn primary"
               disabled={exportingWav() || !activeBand()}
               onClick={handleExportWav}
-              title={!activeBand() ? L("Выберите полосу для экспорта", "Select a band to export") : L("Экспортировать FIR в WAV", "Export the FIR to WAV")}
+              title={!activeBand() ? L("Выберите полосу для экспорта", "Select a band to export") : L("Экспортировать FIR этой полосы в WAV", "Export this band's FIR to WAV")}
             >
               {exportingWav() ? L("Экспорт…", "Exporting…") : L("Экспорт WAV", "Export WAV")}
             </button>
+            <button
+              type="button"
+              class="tb-btn"
+              onClick={openConvolverSummary}
+              title={L("Сводка для конвольвера и экспорт WAV всех полос", "Convolver summary and batch WAV export")}
+            >
+              {L("Все полосы…", "All bands…")}
+            </button>
           </div>
         </div>
-
-        {/* Export legend — Model + FIR (mag & phase) */}
-        <div class="sum-vis-table">
-          <table>
-            <thead><tr>
-              <td />
-              <td class="sum-col-header" onClick={() => {
-                const v = !(showExpModel() && showExpFir());
-                setShowExpModel(v); setShowExpFir(v); safeToggleSeries(1, v); safeToggleSeries(2, v);
-              }}>dB</td>
-              <td class="sum-col-header" onClick={() => {
-                const v = !(showExpModelPh() && showExpFirPh());
-                setShowExpModelPh(v); setShowExpFirPh(v); safeToggleSeries(3, v); safeToggleSeries(4, v);
-              }}>°</td>
-            </tr></thead>
-            <tbody>
-              <tr>
-                <td class="sum-row-header" onClick={() => {
-                  const v = !(showExpModel() && showExpModelPh());
-                  setShowExpModel(v); setShowExpModelPh(v); safeToggleSeries(1, v); safeToggleSeries(3, v);
-                }}>MODEL</td>
-                <td class="sum-cell">
-                  <button class={`legend-item ${showExpModel() ? "" : "legend-off"}`}
-                    onClick={() => { const v = !showExpModel(); setShowExpModel(v); safeToggleSeries(1, v); }}>
-                    {/* b141.104 (audit 4.15): «Model dB» is drawn solid. */}
-                    <span class="legend-swatch" style={{ "background-color": exportColors().model, "border-color": exportColors().model }} />
-                  </button>
-                </td>
-                <td class="sum-cell">
-                  <button class={`legend-item ${showExpModelPh() ? "" : "legend-off"}`}
-                    onClick={() => { const v = !showExpModelPh(); setShowExpModelPh(v); safeToggleSeries(3, v); }}>
-                    <span class="legend-swatch legend-swatch-dash" style={{ "border-color": exportColors().modelPhase }} />
-                  </button>
-                </td>
-              </tr>
-              <tr>
-                <td class="sum-row-header" onClick={() => {
-                  const v = !(showExpFir() && showExpFirPh());
-                  setShowExpFir(v); setShowExpFirPh(v); safeToggleSeries(2, v); safeToggleSeries(4, v);
-                }}>FIR</td>
-                <td class="sum-cell">
-                  <button class={`legend-item ${showExpFir() ? "" : "legend-off"}`}
-                    onClick={() => { const v = !showExpFir(); setShowExpFir(v); safeToggleSeries(2, v); }}>
-                    <span class="legend-swatch" style={{ "background-color": exportColors().fir, "border-color": exportColors().fir }} />
-                  </button>
-                </td>
-                <td class="sum-cell">
-                  <button class={`legend-item ${showExpFirPh() ? "" : "legend-off"}`}
-                    onClick={() => { const v = !showExpFirPh(); setShowExpFirPh(v); safeToggleSeries(4, v); }}>
-                    <span class="legend-swatch legend-swatch-dash" style={{ "border-color": exportColors().firPhase }} />
-                  </button>
-                </td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
-        <Show when={exportMetrics()}>
-          {(m) => <ExportMetricsBar m={m()} />}
-        </Show>
       </Show>
-      {/* b141.146: the Σ matrix moved under the plot — SumStrip (bands + crossover cards) */}
-      <Show when={!isSum() && showLegend() && legendEntries.length > 0 && plotTab() === "freq"}>
-        {/* Freq band matrix — checkboxes like IR/Step */}
-        <div class="sum-vis-table">
+
+      {/* Unified single-row curve visibility bar for single-band mode (always 28px tall — zero layout jump) */}
+      <Show when={!isSum()}>
+        {/* SPL band curve bar */}
+        <Show when={plotTab() === "freq"}>
           {(() => {
-            // b141.80: FIR (the file's own curve) and CORR FIR (measurement
-            // through the file) rows — the band legend has a fixed row list.
-            const categories: ("target" | "measurement" | "corrected" | "peq" | "fir" | "corrfir")[] =
+            const categories: ("measurement" | "target" | "peq" | "corrected" | "fir" | "corrfir")[] =
               ["measurement", "target", "peq", "corrected", "fir", "corrfir"];
-            const catLabels: Record<string, string> = { target: "TARGET", measurement: "MEAS", corrected: "CORR", peq: "PEQ", fir: "FIR", corrfir: "CORR FIR" };
-            // b141.88: a 2-row table — SPL / Phase rows × curve columns,
-            // a visibility checkbox per cell. Three short rows instead of the
-            // b141.83 run-on line; the old one-row-per-curve table (b141.80)
-            // took six rows of chart height.
+            const catTitleMap = (cat: string) => ({
+              measurement: L("Замер", "Meas"),
+              target: L("Цель", "Target"),
+              peq: "PEQ",
+              corrected: L("Коррекция", "Corr"),
+              fir: "FIR",
+              corrfir: L("Через FIR", "Thru FIR"),
+            }[cat] ?? cat);
+            const snapNumOf = (lbl: string): string | null => lbl.match(/^Snap (\d+)(?:\b|$)/)?.[1] ?? null;
+            const snapGroups = () => {
+              const seen = new Set<string>();
+              const nums: string[] = [];
+              for (const e of legendEntries) {
+                if (e.category !== "snapshot") continue;
+                const n = snapNumOf(e.label);
+                if (n && !seen.has(n)) { seen.add(n); nums.push(n); }
+              }
+              return nums;
+            };
             const present = () => categories.filter(c => legendEntries.some(e => e.category === c));
-            // b141.104 (audit 4.13): rows by scale (a phase label ends in «°»),
-            // not by dash — «Meas (ext)» / «Corr (ext)» are dashed SPL curves
-            // and were switched by the Phase row.
-            const rows: { label: string; phase: boolean }[] = [{ label: "SPL", phase: false }, { label: "Phase", phase: true }];
+            const inScale = (phase: boolean) => (e: LegendEntry) =>
+              isPhaseEntry(e) === phase && categories.includes(e.category as typeof categories[number]);
+            const hasAnyPhase = () => legendEntries.some(inScale(true));
+            const anyMagOn = () => legendEntries.some(e => inScale(false)(e) && e.visible);
+            const anyPhOn = () => legendEntries.some(e => inScale(true)(e) && e.visible);
             return (
-              <table class="band-vis-table">
-                <thead>
-                  <tr>
-                    <th class="sum-corner" />
-                    <For each={present()}>
-                      {(cat) => {
-                        const anyOn = () => legendEntries.some(e => e.category === cat && e.visible);
-                        return <th class={anyOn() ? "" : "cat-off"} onClick={() => toggleCategory(cat)}>{catLabels[cat]}</th>;
+              <div class="band-curve-bar" role="toolbar" aria-label={L("Видимость кривых", "Curve visibility")}>
+                <Show when={legendEntries.length > 0}>
+                  <button
+                    type="button"
+                    class={`bcb-master ${anyMagOn() ? "on" : ""}`}
+                    onClick={() => toggleEntries(inScale(false))}
+                    title={L("Показать/скрыть все кривые АЧХ (дБ)", "Show/hide all magnitude curves (dB)")}
+                  >{L("дБ", "dB")}</button>
+                  <Show when={hasAnyPhase()}>
+                    <button
+                      type="button"
+                      class={`bcb-master ${anyPhOn() ? "on" : ""}`}
+                      onClick={() => toggleEntries(inScale(true))}
+                      title={L("Показать/скрыть все кривые фазы (°)", "Show/hide all phase curves (°)")}
+                    >°</button>
+                  </Show>
+                  <span class="bcb-sep" />
+                  <For each={present()}>
+                  {(cat) => {
+                    const magE = () => legendEntries.find(e => e.category === cat && !isPhaseEntry(e));
+                    const magOn = () => legendEntries.some(e => e.category === cat && !isPhaseEntry(e) && e.visible);
+                    const phE = () => legendEntries.find(e => e.category === cat && isPhaseEntry(e));
+                    const phOn = () => legendEntries.some(e => e.category === cat && isPhaseEntry(e) && e.visible);
+                    return (
+                      <div class="bcb-group">
+                        <Show when={magE()} fallback={
+                          <button type="button" class="bcb-pill" onClick={() => toggleCategory(cat)}>{catTitleMap(cat)}</button>
+                        }>
+                          {(e) => (
+                            <button
+                              type="button"
+                              class={`bcb-pill ${magOn() ? "on" : "off"}`}
+                              aria-pressed={magOn()}
+                              title={`${catTitleMap(cat)} (dB)`}
+                              onClick={() => toggleEntries((le) => le.category === cat && !isPhaseEntry(le))}
+                            >
+                              <span
+                                class={`bcb-swatch ${e().dash ? "bcb-swatch-dash" : ""}`}
+                                style={{ "background-color": e().dash || !magOn() ? "transparent" : e().color, "border-color": e().color }}
+                              />
+                              <span>{catTitleMap(cat)}</span>
+                            </button>
+                          )}
+                        </Show>
+                        <Show when={phE()}>
+                          {(pe) => (
+                            <button
+                              type="button"
+                              class={`bcb-cap ${phOn() ? "on" : "off"}`}
+                              aria-pressed={phOn()}
+                              title={`${catTitleMap(cat)} (°)`}
+                              style={{ "--cap-color": pe().color }}
+                              onClick={() => toggleEntries((le) => le.category === cat && isPhaseEntry(le))}
+                            >°</button>
+                          )}
+                        </Show>
+                      </div>
+                    );
+                  }}
+                  </For>
+                  <Show when={snapGroups().length > 0}>
+                    <span class="bcb-sep" />
+                    <For each={snapGroups()}>
+                      {(num) => {
+                        const inGroup = (e: LegendEntry) => e.category === "snapshot" && snapNumOf(e.label) === num;
+                        const magEntries = () => legendEntries.filter((e) => inGroup(e) && !isPhaseEntry(e));
+                        const phEntries = () => legendEntries.filter((e) => inGroup(e) && isPhaseEntry(e));
+                        const magOn = () => magEntries().some((e) => e.visible);
+                        const phOn = () => phEntries().some((e) => e.visible);
+                        const color = () => (magEntries()[0] ?? phEntries()[0])?.color ?? "#A78BFA";
+                        const details = () => {
+                          const src = magEntries().length > 0 ? magEntries() : phEntries();
+                          const names = src.map((e) => {
+                            const raw = isPhaseEntry(e) ? e.label.slice(0, -2) : e.label;
+                            return raw.replace(/^Snap \d+\s*/, "") || L("кривая", "curve");
+                          });
+                          return `${L("Снимок", "Snap")} #${num}: ${names.join(", ")}`;
+                        };
+                        return (
+                          <div class="bcb-group">
+                            <Show when={magEntries().length > 0} fallback={
+                              <button
+                                type="button"
+                                class={`bcb-pill ${phOn() ? "on" : "off"}`}
+                                aria-pressed={phOn()}
+                                title={`${details()} (°)`}
+                                onClick={() => toggleEntries((le) => inGroup(le) && isPhaseEntry(le))}
+                              >
+                                <span class="bcb-swatch bcb-swatch-dash" style={{ "border-color": color() }} />
+                                <span>#{num}</span>
+                              </button>
+                            }>
+                              <button
+                                type="button"
+                                class={`bcb-pill ${magOn() ? "on" : "off"}`}
+                                aria-pressed={magOn()}
+                                title={`${details()} (dB)`}
+                                onClick={() => toggleEntries((le) => inGroup(le) && !isPhaseEntry(le))}
+                              >
+                                <span class="bcb-swatch bcb-swatch-dash" style={{ "border-color": color() }} />
+                                <span>#{num}</span>
+                              </button>
+                            </Show>
+                            <Show when={phEntries().length > 0 && magEntries().length > 0}>
+                              <button
+                                type="button"
+                                class={`bcb-cap ${phOn() ? "on" : "off"}`}
+                                aria-pressed={phOn()}
+                                title={`${details()} (°)`}
+                                style={{ "--cap-color": color() }}
+                                onClick={() => toggleEntries((le) => inGroup(le) && isPhaseEntry(le))}
+                              >°</button>
+                            </Show>
+                          </div>
+                        );
                       }}
                     </For>
-                  </tr>
-                </thead>
-                <tbody>
-                  <For each={rows}>
-                    {(row) => {
-                      const inRow = (e: LegendEntry) => isPhaseEntry(e) === row.phase && categories.includes(e.category as typeof categories[number]);
-                      const anyOn = () => legendEntries.some(e => inRow(e) && e.visible);
-                      return (
-                        <tr>
-                          <td class={`sum-row-header ${anyOn() ? "" : "cat-off"}`} onClick={() => toggleEntries(inRow)}>{row.label}</td>
-                          <For each={present()}>
-                            {(cat) => {
-                              const ent = () => legendEntries.find(e => e.category === cat && isPhaseEntry(e) === row.phase);
-                              return (
-                                <td class={ent() ? "sum-cell" : "sum-cell sum-cell-empty"}>
-                                  <Show when={ent()} fallback={"—"}>{(e) => (
-                                    <button class={`legend-item ${e().visible ? "" : "legend-off"}`}
-                                      title={`${catLabels[cat]} ${row.label}`}
-                                      onClick={() => toggleLegendEntry(legendEntries.indexOf(e()))}>
-                                      <span class="legend-swatch" style={{ "background-color": e().visible ? e().color : "transparent", "border-color": e().color }} />
-                                    </button>
-                                  )}</Show>
-                                </td>
-                              );
-                            }}
-                          </For>
-                        </tr>
-                      );
-                    }}
-                  </For>
-                </tbody>
-              </table>
+                  </Show>
+                </Show>
+              </div>
             );
           })()}
-        </div>
+        </Show>
+
+        {/* IR/Step band curve bar */}
+        <Show when={plotTab() === "ir"}>
+          {(() => {
+            const categories: ("measurement" | "target" | "corrected")[] = ["measurement", "target", "corrected"];
+            const catTitleMap = (cat: string) => ({
+              measurement: L("Замер", "Meas"),
+              target: L("Цель", "Target"),
+              corrected: L("Коррекция", "Corr"),
+            }[cat] ?? cat);
+            const snapNumOf = (lbl: string): string | null => lbl.match(/^Snap (\d+)(?:\b|$)/)?.[1] ?? null;
+            const irSnapGroups = () => {
+              const seen = new Set<string>();
+              const nums: string[] = [];
+              for (const e of legendEntries) {
+                if (e.category !== "snapshot") continue;
+                const n = snapNumOf(e.label);
+                if (n && !seen.has(n)) { seen.add(n); nums.push(n); }
+              }
+              return nums;
+            };
+            const anyIrOn = () => legendEntries.some(e => e.label.endsWith(" IR") && e.visible);
+            const anyStepOn = () => legendEntries.some(e => e.label.endsWith(" Step") && e.visible);
+            const zone = () => {
+              const b = activeBand();
+              if (!b || !legendEntries.some((e) => e.category === "target" || e.category === "corrected")) return null;
+              return preRingZoneMs([b] as BandState[]);
+            };
+            const zoneTitle = () => zone() != null
+              ? L(`Зона предзвона: ${zone()!.toFixed(2)} мс — 2 периода нижнего линейно-фазового раздела`,
+                  `Pre-ring zone: ${zone()!.toFixed(2)} ms — 2 periods of the lowest linear-phase crossover`)
+              : L("Нет линейно-фазовых разделов — предзвон не ожидается", "No linear-phase crossovers — no pre-ringing expected");
+            return (
+              <div class="band-curve-bar" role="toolbar" aria-label={L("Видимость кривых", "Curve visibility")}>
+                <Show when={legendEntries.length > 0}>
+                  <button
+                    type="button"
+                    class={`bcb-master ${anyIrOn() ? "on" : ""}`}
+                    onClick={() => toggleAllIrOrStep("IR")}
+                    title={L("Показать/скрыть все импульсные характеристики (IR)", "Show/hide all impulse responses (IR)")}
+                  >IR</button>
+                  <button
+                    type="button"
+                    class={`bcb-master ${anyStepOn() ? "on" : ""}`}
+                    onClick={() => toggleAllIrOrStep("Step")}
+                    title={L("Показать/скрыть все переходные характеристики (Step)", "Show/hide all step responses (Step)")}
+                  >Step</button>
+                  <span class="bcb-sep" />
+                  <For each={categories}>
+                  {(cat) => {
+                    const irE = () => legendEntries.find(e => e.category === cat && e.label.endsWith(" IR"));
+                    const stE = () => legendEntries.find(e => e.category === cat && e.label.endsWith(" Step"));
+                    return (
+                      <Show when={irE() || stE()}>
+                        <div class="bcb-group">
+                          <Show when={irE()}>
+                            {(e) => (
+                              <button
+                                class={`bcb-pill ${e().visible ? "on" : "off"}`}
+                                aria-pressed={e().visible}
+                                title={`${catTitleMap(cat)} · IR`}
+                                onClick={() => {
+                                  const idx = legendEntries.findIndex(le => le.seriesIdx === e().seriesIdx);
+                                  if (idx >= 0) toggleLegendEntry(idx);
+                                }}
+                              >
+                                <span
+                                  class={`bcb-swatch ${e().dash ? "bcb-swatch-dash" : ""}`}
+                                  style={{ "background-color": e().dash || !e().visible ? "transparent" : e().color, "border-color": e().color }}
+                                />
+                                <span>{catTitleMap(cat)}</span>
+                              </button>
+                            )}
+                          </Show>
+                          <Show when={stE()}>
+                            {(se) => (
+                              <button
+                                class={`bcb-cap ${se().visible ? "on" : "off"}`}
+                                aria-pressed={se().visible}
+                                title={`${catTitleMap(cat)} · Step`}
+                                style={{ "--cap-color": se().color }}
+                                onClick={() => {
+                                  const idx = legendEntries.findIndex(le => le.seriesIdx === se().seriesIdx);
+                                  if (idx >= 0) toggleLegendEntry(idx);
+                                }}
+                              >Step</button>
+                            )}
+                          </Show>
+                        </div>
+                      </Show>
+                    );
+                  }}
+                </For>
+                <span class="bcb-sep" />
+                <button
+                  class={`bcb-pill ${irShowMasking() && zone() != null ? "on" : "off"}`}
+                  disabled={zone() == null}
+                  aria-pressed={irShowMasking() && zone() != null}
+                  title={zoneTitle()}
+                  onClick={() => { setIrShowMasking(!irShowMasking()); irToggleRedraw(); }}
+                >
+                  <span
+                    class="bcb-swatch"
+                    style={{
+                      "background-color": irShowMasking() && zone() != null ? "rgba(34,197,94,0.55)" : "transparent",
+                      "border-color": "rgba(34,197,94,0.75)",
+                    }}
+                  />
+                    <span>{L("Предзвон", "Pre-ring")}</span>
+                  </button>
+                  <Show when={irSnapGroups().length > 0}>
+                    <span class="bcb-sep" />
+                    <For each={irSnapGroups()}>
+                      {(num) => {
+                        const inGroup = (e: LegendEntry) => e.category === "snapshot" && snapNumOf(e.label) === num;
+                        const irEntries = () => legendEntries.filter((e) => inGroup(e) && e.label.endsWith(" IR"));
+                        const stEntries = () => legendEntries.filter((e) => inGroup(e) && e.label.endsWith(" Step"));
+                        const irOn = () => irEntries().some((e) => e.visible);
+                        const stOn = () => stEntries().some((e) => e.visible);
+                        const color = () => (irEntries()[0] ?? stEntries()[0])?.color.slice(0, 7) ?? "#A78BFA";
+                        return (
+                          <div class="bcb-group">
+                            <Show when={irEntries().length > 0} fallback={
+                              <button
+                                type="button"
+                                class={`bcb-pill ${stOn() ? "on" : "off"}`}
+                                aria-pressed={stOn()}
+                                title={`${L("Снимок", "Snap")} #${num} · Step`}
+                                onClick={() => toggleEntries((le) => inGroup(le) && le.label.endsWith(" Step"))}
+                              >
+                                <span class="bcb-swatch bcb-swatch-dash" style={{ "border-color": color() }} />
+                                <span>#{num}</span>
+                              </button>
+                            }>
+                              <button
+                                type="button"
+                                class={`bcb-pill ${irOn() ? "on" : "off"}`}
+                                aria-pressed={irOn()}
+                                title={`${L("Снимок", "Snap")} #${num} · IR`}
+                                onClick={() => toggleEntries((le) => inGroup(le) && le.label.endsWith(" IR"))}
+                              >
+                                <span class="bcb-swatch bcb-swatch-dash" style={{ "border-color": color() }} />
+                                <span>#{num}</span>
+                              </button>
+                            </Show>
+                            <Show when={stEntries().length > 0 && irEntries().length > 0}>
+                              <button
+                                type="button"
+                                class={`bcb-cap ${stOn() ? "on" : "off"}`}
+                                aria-pressed={stOn()}
+                                title={`${L("Снимок", "Snap")} #${num} · Step`}
+                                style={{ "--cap-color": color() }}
+                                onClick={() => toggleEntries((le) => inGroup(le) && le.label.endsWith(" Step"))}
+                              >Step</button>
+                            </Show>
+                          </div>
+                        );
+                      }}
+                    </For>
+                  </Show>
+                </Show>
+              </div>
+            );
+          })()}
+        </Show>
+
+        {/* GD band curve bar */}
+        <Show when={plotTab() === "gd"}>
+          <div class="band-curve-bar" role="toolbar" aria-label={L("Видимость кривых", "Curve visibility")}>
+            <For each={legendEntries}>
+              {(e, i) => {
+                const lblMap: Record<string, string> = {
+                  measurement: L("Замер", "Meas"),
+                  target: L("Цель", "Target"),
+                  corrected: L("Коррекция", "Corr"),
+                };
+                const snapNum = () => e.category === "snapshot" ? e.label.match(/^Snap (\d+)/)?.[1] : null;
+                const lbl = () => snapNum() ? `#${snapNum()}` : (lblMap[e.category] ?? e.label);
+                return (
+                  <button
+                    type="button"
+                    class={`bcb-pill ${e.visible ? "on" : "off"}`}
+                    aria-pressed={e.visible}
+                    title={`${e.category === "snapshot" ? `${L("Снимок", "Snap")} #${snapNum()}` : lbl()} (ms)`}
+                    onClick={() => toggleLegendEntry(i())}
+                  >
+                    <span
+                      class={`bcb-swatch ${e.dash ? "bcb-swatch-dash" : ""}`}
+                      style={{ "background-color": e.dash || !e.visible ? "transparent" : e.color, "border-color": e.color }}
+                    />
+                    <span>{lbl()}</span>
+                  </button>
+                );
+              }}
+            </For>
+          </div>
+        </Show>
+
+        {/* Export band curve bar + fixed-height metrics row */}
+        <Show when={plotTab() === "export"}>
+          <div class="band-curve-bar" role="toolbar" aria-label={L("Видимость кривых экспорта", "Export curve visibility")}>
+            <button
+              class={`bcb-master ${showExpModel() || showExpFir() ? "on" : ""}`}
+              title={L("Показать/скрыть кривые АЧХ (дБ)", "Show/hide magnitude curves (dB)")}
+              onClick={() => {
+                const v = !(showExpModel() && showExpFir());
+                setShowExpModel(v); setShowExpFir(v); safeToggleSeries(1, v); safeToggleSeries(2, v);
+              }}
+            >{L("дБ", "dB")}</button>
+            <button
+              class={`bcb-master ${showExpModelPh() || showExpFirPh() ? "on" : ""}`}
+              title={L("Показать/скрыть кривые фазы (°)", "Show/hide phase curves (°)")}
+              onClick={() => {
+                const v = !(showExpModelPh() && showExpFirPh());
+                setShowExpModelPh(v); setShowExpFirPh(v); safeToggleSeries(3, v); safeToggleSeries(4, v);
+              }}
+            >°</button>
+            <span class="bcb-sep" />
+            <div class="bcb-group">
+              <button
+                class={`bcb-pill ${showExpModel() ? "on" : "off"}`}
+                aria-pressed={showExpModel()}
+                title={L("Модель · АЧХ (дБ)", "Model · SPL (dB)")}
+                onClick={() => { const v = !showExpModel(); setShowExpModel(v); safeToggleSeries(1, v); }}
+              >
+                <span class="bcb-swatch" style={{ "background-color": showExpModel() ? exportColors().model : "transparent", "border-color": exportColors().model }} />
+                <span>{L("Модель", "Model")}</span>
+              </button>
+              <button
+                class={`bcb-cap ${showExpModelPh() ? "on" : "off"}`}
+                aria-pressed={showExpModelPh()}
+                title={L("Модель · фаза (°)", "Model · phase (°)")}
+                style={{ "--cap-color": exportColors().modelPhase }}
+                onClick={() => { const v = !showExpModelPh(); setShowExpModelPh(v); safeToggleSeries(3, v); }}
+              >°</button>
+            </div>
+            <div class="bcb-group">
+              <button
+                class={`bcb-pill ${showExpFir() ? "on" : "off"}`}
+                aria-pressed={showExpFir()}
+                title={L("Реализованный FIR · АЧХ (дБ)", "Realized FIR · SPL (dB)")}
+                onClick={() => { const v = !showExpFir(); setShowExpFir(v); safeToggleSeries(2, v); }}
+              >
+                <span class="bcb-swatch" style={{ "background-color": showExpFir() ? exportColors().fir : "transparent", "border-color": exportColors().fir }} />
+                <span>FIR</span>
+              </button>
+              <button
+                class={`bcb-cap ${showExpFirPh() ? "on" : "off"}`}
+                aria-pressed={showExpFirPh()}
+                title={L("Реализованный FIR · фаза (°)", "Realized FIR · phase (°)")}
+                style={{ "--cap-color": exportColors().firPhase }}
+                onClick={() => { const v = !showExpFirPh(); setShowExpFirPh(v); safeToggleSeries(4, v); }}
+              >°</button>
+            </div>
+            <Show when={expSnapGroups().length > 0}>
+              <span class="bcb-sep" />
+              <For each={expSnapGroups()}>
+                {(g, gi) => (
+                  <div class="bcb-group">
+                    <Show when={g.magIdx != null} fallback={
+                      <button
+                        type="button"
+                        class={`bcb-pill ${g.phOn ? "on" : "off"}`}
+                        aria-pressed={g.phOn}
+                        title={`${L("Снимок", "Snap")} #${g.num}: FIR (°)`}
+                        onClick={() => {
+                          const v = !g.phOn;
+                          expSnapVis.set(`Snap ${g.num}:ph`, v);
+                          if (g.phIdx != null) safeToggleSeries(g.phIdx, v);
+                          setExpSnapGroups((prev) => prev.map((x, k) => (k === gi() ? { ...x, phOn: v } : x)));
+                        }}
+                      >
+                        <span class="bcb-swatch bcb-swatch-dash" style={{ "border-color": g.color }} />
+                        <span>#{g.num}</span>
+                      </button>
+                    }>
+                      <button
+                        type="button"
+                        class={`bcb-pill ${g.magOn ? "on" : "off"}`}
+                        aria-pressed={g.magOn}
+                        title={`${L("Снимок", "Snap")} #${g.num}: FIR (dB)`}
+                        onClick={() => {
+                          const v = !g.magOn;
+                          expSnapVis.set(`Snap ${g.num}:mag`, v);
+                          if (g.magIdx != null) safeToggleSeries(g.magIdx, v);
+                          setExpSnapGroups((prev) => prev.map((x, k) => (k === gi() ? { ...x, magOn: v } : x)));
+                        }}
+                      >
+                        <span class="bcb-swatch bcb-swatch-dash" style={{ "border-color": g.color }} />
+                        <span>#{g.num}</span>
+                      </button>
+                    </Show>
+                    <Show when={g.phIdx != null && g.magIdx != null}>
+                      <button
+                        type="button"
+                        class={`bcb-cap ${g.phOn ? "on" : "off"}`}
+                        aria-pressed={g.phOn}
+                        title={`${L("Снимок", "Snap")} #${g.num}: FIR (°)`}
+                        style={{ "--cap-color": g.color }}
+                        onClick={() => {
+                          const v = !g.phOn;
+                          expSnapVis.set(`Snap ${g.num}:ph`, v);
+                          if (g.phIdx != null) safeToggleSeries(g.phIdx, v);
+                          setExpSnapGroups((prev) => prev.map((x, k) => (k === gi() ? { ...x, phOn: v } : x)));
+                        }}
+                      >°</button>
+                    </Show>
+                  </div>
+                )}
+              </For>
+            </Show>
+          </div>
+          <div class="export-metrics-slot">
+            <Show when={exportMetrics()}>
+              {(m) => <ExportMetricsBar m={m()} />}
+            </Show>
+          </div>
+        </Show>
       </Show>
       <div class="plot-body">
         <div class="plot-center">
@@ -4674,7 +5098,7 @@ export default function FrequencyPlot() {
             <button class="axis-btn" onClick={() => scrollY(1)} aria-label={L("Сдвинуть вверх (dB)", "Scroll up (dB)")} title={L("Сдвинуть вверх (dB)", "Scroll up (dB)")}>▲</button>
             <button class="axis-btn" onClick={() => scrollY(-1)} aria-label={L("Сдвинуть вниз (dB)", "Scroll down (dB)")} title={L("Сдвинуть вниз (dB)", "Scroll down (dB)")}>▼</button>
             <button class="axis-btn" onClick={() => zoomY(1.6)} aria-label={L("Отдалить (dB)", "Zoom out (dB)")} title={L("Отдалить (dB)", "Zoom out (dB)")}>−</button>
-            <button class="axis-btn fit-btn" onClick={fitData} aria-label={L("Вписать данные в окно", "Fit data to view")} title={L("Вписать данные в окно", "Fit data to view")}>FIT</button>
+            <button class="axis-btn fit-btn" onClick={fitData} aria-label={L("Вписать данные в окно", "Fit data to view")} title={L("Вписать данные в окно", "Fit data to view")}>⤢</button>
           </div>
           <Show when={plotTab() === "freq" || plotTab() === "export"}>
             <div class="axis-controls axis-controls-y axis-controls-y-right">
@@ -4694,7 +5118,7 @@ export default function FrequencyPlot() {
       </div>
       <Show when={isSum()}>
         <SumStrip
-          visEnabled={() => legendEntries.length > 0 && (plotTab() === "freq" || plotTab() === "ir")}
+          visEnabled={() => legendEntries.length > 0 && (plotTab() === "freq" || plotTab() === "ir" || plotTab() === "gd")}
           pairMode={() => plotTab() === "ir"}
           cell={(col, cat) => findCellEntry(col, cat)}
           cellPair={(col, cat) => findCellEntryPair(col, cat)}
@@ -4704,6 +5128,7 @@ export default function FrequencyPlot() {
           }}
           toggleColumn={toggleColumn}
           toggleCategory={toggleCategory}
+          bandIncluded={isBandColumnActive}
           convDelays={convDelays}
           xoX={xoX}
           hotXo={hotXoBand}

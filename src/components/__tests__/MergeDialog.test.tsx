@@ -60,4 +60,26 @@ describe("MergeDialog auto offset", () => {
     await flush();
     expect(invoke.mock.calls[0][1].config.level_offset_db).toBe(0);
   });
+
+  it("pre-populates saved mergeSource for interactive re-merge (a2)", async () => {
+    invoke.mockImplementation(async () => ({ auto_level_offset_db: -2.0, measurement: {} }));
+    invoke.mockClear();
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    dispose = render(() => (
+      <MergeDialog
+        initialSource={{
+          nfPath: "/proj/woo_nf.txt",
+          ffPath: "/proj/woo_ff.txt",
+          config: { splice_freq: 350, blend_octaves: 2.0, level_offset_db: -1.5, match_range: null, baffle: null },
+        }}
+        onClose={() => {}}
+        onMerge={() => {}}
+      />
+    ), host);
+    await flush();
+    expect(document.body.textContent).toContain("woo_nf");
+    expect(document.body.textContent).toContain("woo_ff");
+    expect((document.getElementById("merge-blend") as HTMLSelectElement).value).toBe("2");
+  });
 });

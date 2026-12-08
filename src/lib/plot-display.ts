@@ -3,6 +3,7 @@
 // in the render functions.
 
 import type { PeqBand } from "./types";
+import type { FreqSnapshot } from "../stores/bands";
 import { alignmentPhaseDeg } from "./types";
 import { unwrapDegrees } from "./plot-helpers";
 import { bulkDelaySeconds, shortestPhaseDelta } from "./band-evaluator/grid";
@@ -196,4 +197,237 @@ export function sumGroupDelayMs(freq: readonly number[], parts: readonly (GdPart
     out[j] = -dTh / (2 * Math.PI) * 1000;
   }
   return out;
+}
+
+// ---------------------------------------------------------------------------
+// Σ phase HF reference delay & stopband phase masking (b142)
+// ---------------------------------------------------------------------------
+
+/** Shift a wrapped or unwrapped phase array (degrees) by a reference time
+ *  `refDelaySec` (+360·f·τ), reduced modulo 360° into (−180, 180] per bin.
+ *  Because wrap360(wrap360(θ) + Δ) === wrap360(θ + Δ), this recovers the exact
+ *  delay-compensated phase angle on every bin without unwrapping or HF grid
+ *  aliasing — even when `refDelaySec` is several milliseconds on a 512-point
+ *  log grid. */
+export function shiftPhaseByRefDelay(
+  freq: readonly number[],
+  phase: readonly number[],
+  refDelaySec: number,
+): number[] {
+  if (Math.abs(refDelaySec) < 1e-9) return phase.slice();
+  return phase.map((p, j) => shortestPhaseDelta((p ?? 0) + 360 * freq[j] * refDelaySec));
+}
+
+/** Hide per-band phase in deep stopband (more than `maxDropDb` below that
+ *  band's own peak level) on the Σ chart so a rolled-off woofer/mid at −80 dB
+ *  does not draw irrelevant phase wraps across the 2–30 kHz HF region. */
+export function maskStopbandPhase(
+  mag: readonly number[],
+  wrappedPhase: readonly (number | null)[],
+  maxDropDb = 45,
+): (number | null)[] {
+  let peakDb = -Infinity;
+  for (const m of mag) {
+    if (Number.isFinite(m) && m > peakDb) peakDb = m;
+  }
+  if (!Number.isFinite(peakDb) || peakDb <= -190) return wrappedPhase.slice();
+  const floorDb = peakDb - maxDropDb;
+  return wrappedPhase.map((ph, j) => {
+    const m = mag[j];
+    return ph != null && Number.isFinite(m) && m >= floorDb ? ph : null;
+  });
+}
+
+function weightedMedian(samples: { val: number; weight: number }[]): number {
+  if (samples.length === 0) return 0;
+  const sorted = samples.slice().sort((a, b) => a.val - b.val);
+  let totalW = 0;
+  for (const s of sorted) totalW += s.weight;
+  if (!(totalW > 0)) return sorted[sorted.length >> 1].val;
+  let acc = 0;
+  const half = totalW * 0.5;
+  for (const s of sorted) {
+    acc += s.weight;
+    if (acc >= half) return s.val;
+  }
+  return sorted[sorted.length - 1].val;
+}
+
+/** Automatic HF arrival reference delay (seconds) for the Σ SPL+Phase display.
+ *
+ *  Causal convolver delays (`alignmentDelay ≥ 0`) anchor t = 0 at the latest
+ *  driver (typically the woofer), putting +1..3 ms on the tweeter; unremoved
+ *  measurement time-of-flight adds more. Without shifting the display origin
+ *  to the HF acoustic arrival, Σ phase wraps every 1/τ Hz (15–50 vertical
+ *  sawtooth lines across 2–20 kHz, and null-erased above ~18 kHz).
+ *
+ *  Uses the Δf-weighted median of the alias-free `sumGroupDelayMs` over the
+ *  HF passband (above the highest crossover, up to 18 kHz), which minimizes
+ *  total linear-frequency phase drift ∫|GD(f) − τ_ref| df across HF while
+ *  rejecting narrow diffraction notches. */
+export function sumHfRefDelaySeconds(
+  freq: readonly number[],
+  parts: readonly (GdPart | null)[],
+  highestHpHz = 0,
+): number {
+  const n = freq.length;
+  if (n < 2) return 0;
+  const gdMs = sumGroupDelayMs(freq, parts);
+
+  // Coherent sum magnitude (dB) to restrict estimation to active passband bins
+  const sumMag = new Float64Array(n);
+  let peakDb = -Infinity;
+  for (let j = 0; j < n; j++) {
+    let re = 0, im = 0;
+    for (const p of parts) {
+      if (!p) continue;
+      const m = p.mag[j];
+      if (!Number.isFinite(m) || m <= -200) continue;
+      const a = p.sign * Math.pow(10, m / 20);
+      const thDeg = (p.phase[j] ?? 0) + alignmentPhaseDeg(freq[j], p.delay);
+      const th = (thDeg - 360 * Math.round(thDeg / 360)) * Math.PI / 180;
+      re += a * Math.cos(th);
+      im += a * Math.sin(th);
+    }
+    const amp = Math.hypot(re, im);
+    const db = amp > 1e-12 ? 20 * Math.log10(amp) : -200;
+    sumMag[j] = db;
+    if (freq[j] >= 20 && freq[j] <= 20000 && db > peakDb) peakDb = db;
+  }
+  if (!Number.isFinite(peakDb)) {
+    for (let j = 0; j < n; j++) if (sumMag[j] > peakDb) peakDb = sumMag[j];
+  }
+  if (!Number.isFinite(peakDb) || peakDb <= -180) return 0;
+
+  const activeThreshold = peakDb - 12;
+  const dfAt = (j: number) => Math.max(1e-6, j > 0 ? freq[j] - freq[j - 1] : freq[1] - freq[0]);
+  const collect = (fLo: number, fHi: number) => {
+    const out: { val: number; weight: number }[] = [];
+    for (let j = 0; j < n; j++) {
+      const f = freq[j];
+      const gd = gdMs[j];
+      if (f >= fLo && f <= fHi && sumMag[j] >= activeThreshold && Number.isFinite(gd)) {
+        out.push({ val: gd, weight: dfAt(j) });
+      }
+    }
+    return out;
+  };
+
+  const xoFloor = Math.max(2000, highestHpHz * 1.4);
+  // Prefer 4..18 kHz (well clear of midrange crossover GD tails and >18 kHz tweeter breakup)
+  let samples = xoFloor <= 16000 ? collect(Math.max(4000, xoFloor), 18000) : [];
+  if (samples.length < 8 && xoFloor < 18000) {
+    samples = collect(xoFloor, 18000);
+  }
+  if (samples.length < 6) {
+    const allActive = collect(0, Infinity);
+    if (allActive.length === 0) return 0;
+    const start = Math.floor(allActive.length * 0.65);
+    samples = allActive.slice(start);
+  }
+  const refSec = weightedMedian(samples) / 1000;
+  return Math.abs(refSec) < 1e-9 ? 0 : refSec;
+}
+
+// ---------------------------------------------------------------------------
+// Band SPL+Phase (АЧХ) WYSIWYG snapshot capture (b142)
+// ---------------------------------------------------------------------------
+
+const FREQ_SNAP_CATEGORIES = [
+  { category: "corrected", key: "Corr" },
+  { category: "corrfir", key: "FIR\u00D7Meas" },
+  { category: "fir", key: "FIR" },
+  { category: "peq", key: "PEQ" },
+  { category: "target", key: "Tgt" },
+  { category: "measurement", key: "Meas" },
+] as const;
+
+export interface FreqSnapLegendItem {
+  label: string;
+  visible: boolean;
+  seriesIdx: number;
+  category: string;
+}
+
+export type FreqSnapshotItem = FreqSnapshot;
+
+function mergeVisibleSeriesBins(
+  n: number,
+  entries: readonly FreqSnapLegendItem[],
+  chartData: readonly (ArrayLike<number | null | undefined> | undefined)[],
+): { values: (number | null)[]; hasData: boolean } {
+  if (entries.length === 0) return { values: [], hasData: false };
+  const out = new Array<number | null>(n).fill(null);
+  let hasData = false;
+  for (let j = 0; j < n; j++) {
+    for (const e of entries) {
+      const v = chartData[e.seriesIdx]?.[j];
+      if (v != null && Number.isFinite(v)) {
+        out[j] = v;
+        hasData = true;
+        break;
+      }
+    }
+  }
+  return { values: hasData ? out : [], hasData };
+}
+
+/** Capture all currently visible band SPL+Phase (`АЧХ`) curves directly from
+ *  live `chart.data` (WYSIWYG `dBr` and `°`), supporting all 6 live categories
+ *  (`corrected`, `corrfir`, `fir`, `peq`, `target`, `measurement`) and merging
+ *  native + `(ext)` segments bin-by-bin. Existing `"snapshot"` entries are not
+ *  re-captured. Returns `null` when no live curve is visible or `freq` is empty. */
+export function captureFreqSnapshotsFromChart(
+  chartData: readonly (ArrayLike<number | null | undefined> | undefined)[],
+  legend: readonly FreqSnapLegendItem[],
+  existing: readonly FreqSnapshotItem[],
+  palette: readonly string[],
+): FreqSnapshotItem[] | null {
+  const rawFreq = chartData[0];
+  if (!rawFreq || rawFreq.length === 0 || palette.length === 0) return null;
+  const n = rawFreq.length;
+  const freq = new Array<number>(n);
+  for (let j = 0; j < n; j++) {
+    const f = rawFreq[j];
+    if (f == null || !Number.isFinite(f)) return null;
+    freq[j] = f;
+  }
+
+  const isPhase = (lbl: string) => lbl.endsWith("\u00B0");
+  const captured: { key: string; mag: (number | null)[]; phase: (number | null)[] }[] = [];
+
+  for (const { category, key } of FREQ_SNAP_CATEGORIES) {
+    const magEntries = legend.filter((e) => e.visible && e.category === category && !isPhase(e.label));
+    const phEntries = legend.filter((e) => e.visible && e.category === category && isPhase(e.label));
+    const mag = mergeVisibleSeriesBins(n, magEntries, chartData);
+    const phase = mergeVisibleSeriesBins(n, phEntries, chartData);
+    if (mag.hasData || phase.hasData) {
+      captured.push({ key, mag: mag.values, phase: phase.values });
+    }
+  }
+
+  if (captured.length === 0) return null;
+
+  let maxNum = 0;
+  for (const s of existing) {
+    const m = s.label.match(/^Snap (\d+)/);
+    if (m) maxNum = Math.max(maxNum, Number(m[1]));
+  }
+  const nextNum = maxNum + 1;
+  const color = palette[(nextNum - 1) % palette.length];
+  const baseLabel = `Snap ${nextNum}`;
+  const needSuffix = captured.length > 1;
+
+  const newSnaps: FreqSnapshotItem[] = [...existing];
+  for (const c of captured) {
+    newSnaps.push({
+      label: needSuffix ? `${baseLabel} ${c.key}` : baseLabel,
+      freq: [...freq],
+      mag: c.mag,
+      phase: c.phase,
+      color,
+      alreadyNormalized: true,
+    });
+  }
+  return newSnaps;
 }

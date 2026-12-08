@@ -5,8 +5,6 @@ import {
   appState,
   resetAppState,
   createBand,
-  setActiveTab,
-  activeTab,
   setActiveBandSum,
   exportSampleRate,
   setExportSampleRate,
@@ -127,15 +125,19 @@ export function yymmdd(): string {
   return `${yy}${mm}${dd}`;
 }
 
-/** Remove filesystem-unsafe characters, keep Unicode letters */
+const WIN_RESERVED = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i;
+
+/** Remove filesystem-unsafe characters, strip leading/trailing dots & bidi controls, keep Unicode letters */
 export function sanitize(name: string): string {
-  return name
-    .replace(/[<>:"/\\|?*\x00-\x1f]/g, "")
+  let s = name
+    .replace(/[<>:"/\\|?*\x00-\x1f\x7f\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, "")
     .replace(/\s+/g, "-")
     .replace(/-+/g, "-")
-    .replace(/^-|-$/g, "")
-    .replace(/\.+$/g, "")
-    || "untitled";
+    .replace(/^[.\-]+|[.\-]+$/g, "")
+    .slice(0, 120)
+    .replace(/[.\-]+$/g, "");
+  if (!s || WIN_RESERVED.test(s)) s = s ? `_${s}` : "untitled";
+  return s;
 }
 
 /** Last component of a path — `/` or `\\` (b141.103, audit 3.14: Windows). */
@@ -295,8 +297,10 @@ function mapBandToProject(b: BandState): ProjectBand {
   return {
     id: b.id,
     name: b.name,
-    // v2: only omit embedded data if measurementFile is set (fallback: embed data)
-    measurement: isV2 && b.measurementFile ? null : b.measurement,
+    // v2: only omit embedded data if measurementFile is set (fallback: embed data without leaking local source_path)
+    measurement: isV2 && b.measurementFile
+      ? null
+      : (b.measurement ? { ...b.measurement, source_path: null } : null),
     measurement_file: isV2 ? b.measurementFile : null,
     settings: b.settings ? mapSettingsToProject(b.settings) : null,
     target: b.target, // already snake_case
@@ -327,7 +331,7 @@ export function buildProjectData(): ProjectFile {
     export_sample_rate: exportSampleRate(),
     export_taps: exportTaps(),
     export_window: exportWindow(),
-    active_tab: activeTab(),
+    active_tab: "measurements",
     export_hybrid_phase: exportHybridPhase(),
     nested_crossovers: nestedCrossovers(),
     peq_tolerance: tolerance(),
@@ -388,11 +392,13 @@ function mapSettingsFromProject(s: ProjectSettings): PerMeasurementSettings {
 // b140.11: site-local `cloneFilter` removed — replaced by direct calls to
 // `cloneFilterConfig` (single source of truth in src/lib/types.ts).
 
+const HEX_COLOR_RE = /^#[0-9a-fA-F]{6}([0-9a-fA-F]{2})?$/;
+
 function mapBandFromProject(b: ProjectBand, idx: number): BandState {
   return {
     id: b.id,
     name: b.name,
-    measurement: b.measurement,
+    measurement: b.measurement ? { ...b.measurement, source_path: null } : null,
     measurementFile: b.measurement_file ?? null,
     settings: b.settings ? mapSettingsFromProject(b.settings) : null,
     target: {
@@ -407,7 +413,7 @@ function mapBandFromProject(b: ProjectBand, idx: number): BandState {
     exclusionZones: b.exclusion_zones ?? [],
     firResult: null, // FIR not saved — recomputed
     crossNormDb: 0,
-    color: b.color ?? MEASUREMENT_COLORS[idx % MEASUREMENT_COLORS.length],
+    color: b.color && HEX_COLOR_RE.test(b.color) ? b.color : MEASUREMENT_COLORS[idx % MEASUREMENT_COLORS.length],
     alignmentDelay: b.alignment_delay ?? 0,
     peqOptimizedTarget: b.peq_optimized_target ?? null,
   };
@@ -457,19 +463,31 @@ export async function restoreState(project: ProjectFile, projDir: string | null)
         // instead of importing the single file (which may be only one of the sources)
         const ms = band.settings?.mergeSource;
         if (ms) {
-          // Resolve NF/FF paths: use project-relative paths if stored in inbox/
+          // Resolve NF/FF paths strictly inside projDir (reject UNC / external absolute paths)
+          const normSlashes = (s: string) => s.replace(/\\/g, "/").replace(/\/+$/, "");
+          const projPrefix = `${normSlashes(projDir)}/`;
+          const isInsideProj = (p: string) => {
+            if (p.startsWith("\\\\")) return false;
+            const np = normSlashes(p);
+            if (np.startsWith("/") || /^[a-zA-Z]:\//.test(np)) {
+              return np.toLowerCase().startsWith(projPrefix.toLowerCase());
+            }
+            return true;
+          };
           const resolveFile = async (p: string) => {
-            // Try absolute path first (backward compat)
-            const absExists = await invoke<boolean>("check_path_exists", { path: p }).catch(() => false);
-            if (absExists) return p;
-            // Try project-relative
+            if (isInsideProj(p) && (p.startsWith("/") || /^[a-zA-Z]:[\\/]/.test(p))) {
+              const absExists = await invoke<boolean>("check_path_exists", { path: p }).catch(() => false);
+              if (absExists) return p;
+            }
             const base = sanitizeFileName(p);
-            // Project-relative first (snapshots/<id>/<file>, inbox/<file>), then legacy fallbacks.
-            for (const candidate of [`${projDir}/${p}`, `${projDir}/inbox/${base}`, `${projDir}/${base}`]) {
+            const candidates = isInsideProj(p) && !(p.startsWith("/") || /^[a-zA-Z]:[\\/]/.test(p))
+              ? [`${projDir}/${p}`, `${projDir}/inbox/${base}`, `${projDir}/${base}`]
+              : [`${projDir}/inbox/${base}`, `${projDir}/${base}`];
+            for (const candidate of candidates) {
               const exists = await invoke<boolean>("check_path_exists", { path: candidate }).catch(() => false);
               if (exists) return candidate;
             }
-            return p; // fallback to original
+            return `${projDir}/inbox/${base}`;
           };
           try {
             // Validate paths before resolving
@@ -571,9 +589,6 @@ export async function restoreState(project: ProjectFile, projDir: string | null)
   // with partially restored state (e.g. new bands + old export settings)
   batch(() => {
     resetAppState(newState);
-    const validTabs = ["measurements", "target", "peq", "export"];
-    const savedTab = project.active_tab === "align" ? "target" : project.active_tab;
-    setActiveTab((validTabs.includes(savedTab) ? savedTab : "measurements") as any);
     // b141.6 (audit): defaults for hand-edited / ancient projects — undefined
     // here used to propagate into FirConfig (serde reject) and WAV filenames.
     // 2026-09-05 audit: values outside the dropdown sets left the select
@@ -692,7 +707,7 @@ async function copyPendingMeasurements(): Promise<void> {
 // Public API
 // ---------------------------------------------------------------------------
 
-const FILTERS = [{ name: "PhaseForge Project", extensions: ["pfproj"] }];
+const projectFilters = () => [{ name: L("Проект PhaseForge", "PhaseForge Project"), extensions: ["pfproj"] }];
 
 /** b141.120 (external audit 2026-10-29): `parent/name/` for a new project, or
  *  null after telling the user why not. An existing folder is never reused:
@@ -726,7 +741,7 @@ export async function newProject(): Promise<void> {
 
   // 2. Pick parent folder via native directory dialog
   const parentDir = await open({
-    title: `Select location for "${trimmedName}"`,
+    title: L(`Выберите папку для проекта «${trimmedName}»`, `Select location for "${trimmedName}"`),
     directory: true,
     multiple: false,
   });
@@ -785,7 +800,6 @@ export async function newProject(): Promise<void> {
     nextBandNum: bandCount + 1,
   };
   resetAppState(newState);
-  setActiveTab("target");
   setExportSampleRate(48000);
   setExportTaps(65536);
   setExportWindow("Blackman");
@@ -814,9 +828,10 @@ export async function newProject(): Promise<void> {
   setPeqDirectHigh(F_MAX_WORK);
 
   // 5. Set project signals — .pfproj goes INSIDE the subfolder
+  const folderName = pathBaseName(folderPath) || trimmedName;
   setProjectDir(folderPath);
-  setProjectName(trimmedName);
-  const pfprojPath = `${folderPath}/${trimmedName}.pfproj`;
+  setProjectName(folderName);
+  const pfprojPath = `${folderPath}/${folderName}.pfproj`;
   setCurrentProjectPath(pfprojPath);
   setIsDirty(false);
   clearHistory();
@@ -845,7 +860,7 @@ export function reportProjectError(what: "открыть" | "сохранить"
   else if (/Read error/i.test(raw)) why = L("файл не найден или недоступен для чтения", "the file is missing or cannot be read");
   else if (/Write error/i.test(raw)) why = L("не удалось записать файл (нет прав или места на диске)", "could not write the file (no permission or disk space)");
   else if (/hidden files|traversal|not allowed/i.test(raw)) why = L("путь недопустим для записи", "the path is not allowed for writing");
-  else if (/export_taps|export_sample_rate|measurement/i.test(raw)) why = L("в проекте недопустимые данные: ", "the project holds invalid data: ") + raw;
+  else if (/export_taps|export_sample_rate|measurement|fir_max_boost_db|fir_noise_floor_db|PEQ #|filter order|crossover freq|target level|low_shelf|high_shelf|filter Q|Gaussian shape|alignment_delay/i.test(raw)) why = L("в проекте недопустимые данные: ", "the project holds invalid data: ") + raw;
   console.error(`Project ${what} failed:`, e);
   showToast(L(`Не удалось ${what} проект: ${why}`, `Could not ${what === "открыть" ? "open" : "save"} the project: ${why}`), "warn", 12000);
 }
@@ -890,7 +905,7 @@ async function saveProjectAsInner(): Promise<void> {
 
   // 2. Pick parent folder
   const parentDir = await open({
-    title: `Select location for "${newName}"`,
+    title: L(`Выберите папку для проекта «${newName}»`, `Select location for "${newName}"`),
     directory: true,
     multiple: false,
   });
@@ -924,15 +939,16 @@ async function saveProjectAsInner(): Promise<void> {
   // Save wrote the old .pfproj with paths into the new folder. Roll back.
   const prevName = projectName();
   const pendingIds = appState.bands.filter((b) => b.measurement && !b.measurementFile).map((b) => b.id);
+  const folderName = pathBaseName(newDir) || newName;
   setProjectDir(newDir);
-  setProjectName(newName);
+  setProjectName(folderName);
 
   try {
     // 6. Copy any pending measurements (bands with data but no measurementFile)
     await copyPendingMeasurements();
 
     // 7. Save .pfproj inside the new folder
-    const pfprojPath = `${newDir}/${newName}.pfproj`;
+    const pfprojPath = `${newDir}/${folderName}.pfproj`;
     await doSave(pfprojPath);
   } catch (e) {
     setProjectDir(oldDir);
@@ -960,8 +976,8 @@ export async function loadProject(): Promise<void> {
   if (!(await confirmIfDirty())) return;
 
   const path = await open({
-    title: "Open Project",
-    filters: FILTERS,
+    title: L("Открыть проект", "Open Project"),
+    filters: projectFilters(),
     multiple: false,
     directory: false,
   });

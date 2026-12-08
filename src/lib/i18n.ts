@@ -17,9 +17,22 @@ function initial(): Lang {
 const [lang, setLangSignal] = createSignal<Lang>(initial());
 export { lang };
 
+const langListeners: (() => void)[] = [];
+export function onLangChange(fn: () => void): void {
+  langListeners.push(fn);
+}
+
 /** Tells the backend, whose analysis/export messages are worded per language. */
-function syncBackend(l: Lang): void {
-  try { Promise.resolve(invoke("set_ui_language", { lang: l })).catch(() => {}); } catch { /* no backend (tests) */ }
+function syncBackend(l: Lang, notify = false): void {
+  try {
+    Promise.resolve(invoke("set_ui_language", { lang: l }))
+      .catch(() => {})
+      .finally(() => {
+        if (notify) for (const fn of langListeners) fn();
+      });
+  } catch {
+    if (notify) for (const fn of langListeners) fn();
+  }
 }
 syncBackend(lang());
 try { document.documentElement.lang = lang(); } catch { /* no DOM */ }
@@ -28,8 +41,8 @@ export function setLang(l: Lang): void {
   if (l === lang()) return;
   try { localStorage.setItem(KEY, l); } catch { /* private storage — session only */ }
   setLangSignal(l);
-  document.documentElement.lang = l;
-  syncBackend(l);
+  try { document.documentElement.lang = l; } catch { /* no DOM */ }
+  syncBackend(l, true);
 }
 
 export const isEn = (): boolean => lang() === "en";

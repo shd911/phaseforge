@@ -1,9 +1,9 @@
-import { createSignal, createEffect, createResource, Show } from "solid-js";
+import { createSignal, createEffect, createMemo, onCleanup, untrack, Show } from "solid-js";
 import { unwrap } from "solid-js/store";
-import type { FilterType, FilterConfig, PeqBand, PeqFilterType } from "../lib/types";
+import type { FilterType, FilterConfig, ShelfConfig, PeqBand, PeqFilterType } from "../lib/types";
 import { hasNestableRun } from "../lib/nested-crossovers";
 import NumberInput from "./NumberInput";
-import { cloneFilterConfig, complementPartnerOk, F_MIN_WORK, F_MAX_WORK } from "../lib/types";
+import { cloneFilterConfig, complementPartnerOk, measurementKey, F_MIN_WORK, F_MAX_WORK } from "../lib/types";
 import {
   activeBand,
   appState,
@@ -15,8 +15,11 @@ import {
   presetOfTarget,
   setBandReferenceLevel,
   setBandTilt,
+  setBandLowShelf,
+  setBandHighShelf,
   setBandHighPass,
   setBandLowPass,
+  clearBandMeasurement,
   exportSampleRate,
   exportTaps,
   exportHybridPhase,
@@ -31,7 +34,14 @@ import {
   addExclusionZone,
   removeExclusionZone,
   updateExclusionZone,
-  peqDragging, setPeqDragging, beginInteraction, commitInteraction } from "../stores/bands";
+  peqDragging, setPeqDragging, beginInteraction, commitInteraction,
+} from "../stores/bands";
+import {
+  handleImportMeasurement,
+  setShowMergeDialog,
+  openOrRunBandAnalysis,
+  toggleBandMeasurementDelay,
+} from "../lib/measurement-actions";
 import { attachFieldWheel } from "../lib/wheel-step";
 import { driverName } from "../lib/fir-export";
 import type { PresetName } from "../stores/bands";
@@ -58,25 +68,20 @@ import { showToast } from "../lib/toast";
 import { L, plural } from "../lib/i18n";
 import { qWarnAt, peqNetVerdict, type NetDecay, type NetRingVerdict } from "../lib/peq-quality";
 import { isLinkwitz, linkwitzDefaults, linkwitzTargetHz } from "../lib/linkwitz";
-
-const LT_TITLE = () => L("Трансформация Линквица (ЗЯ): Гц — f0 ящика, Q — его Qtc, дБ — подъём НЧ. Теоретическая правка по предполагаемому спаду 12 дБ/окт; оптимизатор её сохраняет и подгоняет остальное вокруг неё.",
-  "Linkwitz transform (sealed box): Hz — box f0, Q — its Qtc, dB — LF boost. Theoretical, assumes a 12 dB/oct roll-off; the optimizer keeps it and fits the rest around it.");
 import { openHighQPopup } from "./HighQWarningPopup";
 import { invoke } from "@tauri-apps/api/core";
 import { save } from "@tauri-apps/plugin-dialog";
 import { projectDir, sanitize } from "../lib/project-io";
 import { type SectionRing, ringWarning, ringLabel, ringTitle, ringTooLong as ringTooLongFor, preRingMargin, preRingLabel, preRingTitle } from "../lib/section-ring";
 
-/** b141.38: an out-of-range PEQ entry used to be dropped silently while the
- *  field kept showing it — the table and the model disagreed with no hint.
- *  Restore what the model holds and say what the range is. */
+const LT_TITLE = () => L("Трансформация Линквица (ЗЯ): Гц — f0 ящика, Q — его Qtc, дБ — подъём НЧ. Теоретическая правка по предполагаемому спаду 12 дБ/окт; оптимизатор её сохраняет и подгоняет остальное вокруг неё.",
+  "Linkwitz transform (sealed box): Hz — box f0, Q — its Qtc, dB — LF boost. Theoretical, assumes a 12 dB/oct roll-off; the optimizer keeps it and fits the rest around it.");
+
 function rejectPeqInput(el: HTMLInputElement, shown: string, hint: string) {
   el.value = shown;
   showToast(hint, "warn");
 }
 
-/** b141.105 (audit 2026-10-23 §5.9): the PEQ limits, one set for the table,
- *  the «Вручную» row, typing and the wheel. */
 const PEQ_Q_MIN = 0.1;
 const PEQ_Q_MAX = 20;
 const peqGainLimits = () => (exportHybridPhase() ? { lo: -60, hi: 60 } : { lo: -18, hi: 6 });
@@ -85,29 +90,92 @@ const peqGainHint = () => { const l = peqGainLimits(); return L(`Усилени�
 const PEQ_FREQ_HINT = () => L(`Частота PEQ: 20–${F_MAX_WORK} Гц`, `PEQ frequency: 20–${F_MAX_WORK} Hz`);
 const PEQ_Q_HINT = `Q PEQ: ${PEQ_Q_MIN}–${PEQ_Q_MAX}`;
 
-/** Keyboard side of the custom span checkboxes (Lin-φ, «Без отражений»):
- *  they stay span+onClick (WebKit spurious events on a real checkbox), with
- *  role="checkbox" and Space/Enter (§5.15). */
 function checkboxKeys(toggle: () => void) {
   return (e: KeyboardEvent) => {
     if (e.key === " " || e.key === "Enter") { e.preventDefault(); toggle(); }
   };
 }
 
-// Remember last filter config per band so toggle off→on restores settings
-const lastHP = new Map<string, import("../lib/types").FilterConfig>();
-const lastLP = new Map<string, import("../lib/types").FilterConfig>();
+// Remember last filter / shelf configs per band so toggle off→on restores settings
+const lastHP = new Map<string, FilterConfig>();
+const lastLP = new Map<string, FilterConfig>();
+const lastLowShelf = new Map<string, ShelfConfig>();
+const lastHighShelf = new Map<string, ShelfConfig>();
 
+// Module-level synchronous LRU caches + in-flight deduplication for pure DSP IPC
+// readouts (section ring, PEQ auto range, PEQ net decay). Switching bands or
+// Σ tabs, or toggling unrelated checkboxes, reads from memory in 0 ms with
+// zero IPC calls and zero post-render DOM pop-in (b142).
+const sectionRingCache = new Map<string, SectionRing | null>();
+const sectionRingInFlight = new Map<string, Promise<SectionRing | null | undefined>>();
+const peqRangeCache = new Map<string, [number, number] | null>();
+const peqRangeInFlight = new Map<string, Promise<[number, number] | null | undefined>>();
+const peqNetDecayCache = new Map<string, { n: number; r: (NetDecay | null)[] }>();
+const peqNetDecayInFlight = new Map<string, Promise<{ n: number; r: (NetDecay | null)[] } | undefined>>();
 
-/** b141.67 (audit stage 2 B9): the optimizer places LF bands at 20.6 Hz —
- *  rounding them to 21 in the table hid the real value. */
+function lruSet<T>(cache: Map<string, T>, key: string, value: T, maxEntries: number) {
+  if (cache.has(key)) cache.delete(key);
+  cache.set(key, value);
+  while (cache.size > maxEntries) {
+    const oldest = cache.keys().next().value;
+    if (oldest === undefined) break;
+    cache.delete(oldest);
+  }
+}
+
+function useCachedIpc<T>(
+  keyFn: () => string | null,
+  cache: Map<string, T>,
+  inFlight: Map<string, Promise<T | undefined>>,
+  fetcher: () => Promise<T>,
+  maxEntries = 256,
+): () => T | undefined {
+  const initKey = untrack(keyFn);
+  const [val, setVal] = createSignal<T | undefined>(
+    initKey != null && cache.has(initKey) ? cache.get(initKey) : undefined,
+  );
+  createEffect(() => {
+    const k = keyFn();
+    if (k == null) {
+      setVal(undefined);
+      return;
+    }
+    if (cache.has(k)) {
+      const hit = cache.get(k)!;
+      lruSet(cache, k, hit, maxEntries);
+      setVal(() => hit);
+      return;
+    }
+    // Keep displaying previous `val` while the new key resolves (zero height flicker).
+    let p = inFlight.get(k);
+    if (!p) {
+      p = untrack(fetcher)
+        .then((res) => {
+          lruSet(cache, k, res, maxEntries);
+          inFlight.delete(k);
+          return res;
+        })
+        .catch(() => {
+          inFlight.delete(k);
+          return undefined;
+        });
+      inFlight.set(k, p);
+    }
+    let alive = true;
+    onCleanup(() => { alive = false; });
+    void p.then((res) => {
+      if (alive && res !== undefined && untrack(keyFn) === k) {
+        setVal(() => res);
+      }
+    });
+  });
+  return val;
+}
+
 function fmtPeqFreq(f: number): string {
   return f < 100 ? f.toFixed(1) : String(Math.round(f));
 }
 
-/** b141.138: an HF ring of 0.6 ms read as «1» — tenths below 10 ms. */
-/** b141.139: the «мс» cell's tooltip — the filter's own ring, then what it
- *  does to the corrected decay at its frequency. */
 function ringCellTitle(v: NetRingVerdict, halfMs: number): string {
   const own = L(`Звон фильтра до −60 дБ: ${fmtRingMs(v.ms60)} мс, до −100 дБ: ${fmtRingMs(v.ms100)} мс.`,
     `Filter ringing to −60 dB: ${fmtRingMs(v.ms60)} ms, to −100 dB: ${fmtRingMs(v.ms100)} ms.`);
@@ -131,45 +199,147 @@ function ringCellTitle(v: NetRingVerdict, halfMs: number): string {
 }
 
 function fmtRingMs(ms: number | null): string {
-  // b141.144: a non-finite value from the backend arrives as null — a tooltip
-  // that throws stops Solid's update and froze the plot on band switches.
   if (ms == null || !Number.isFinite(ms)) return "—";
   return ms < 10 ? ms.toFixed(1) : String(Math.round(ms));
 }
 
 export default function ControlPanel(props: { rightPanel?: boolean }) {
-  if (props.rightPanel) {
-    // Right panel: Target + PEQ — no tabs, always visible, scrollable
-    return (
-      <div class="right-panel-content">
-        <div class="right-panel-section">
-          <div class="right-panel-title">{L("Цель", "Target")}</div>
-          <FiltersTab />
-        </div>
-        <div class="right-panel-section">
-          <div class="right-panel-title">PEQ</div>
-          <PeqTab />
-        </div>
-      </div>
-    );
-  }
+  if (!props.rightPanel) return null;
 
-  // Bottom panel removed (b126) — controls moved to plot toolbar in FrequencyPlot
-  return null;
+  return (
+    <div class="right-panel-content">
+      <MeasurementSection />
+      <TargetSection />
+      <PeqSection />
+    </div>
+  );
 }
 
 // ---------------------------------------------------------------------------
-// Filters Tab
+// 1. Measurement Section (Замер)
 // ---------------------------------------------------------------------------
 
-function FiltersTab() {
+function MeasurementSection() {
+  const band = () => activeBand();
+  const m = () => band()?.measurement ?? null;
+  const s = () => band()?.settings ?? null;
+
+  const spanText = () => {
+    const meas = m();
+    if (!meas || meas.freq.length === 0) return "";
+    const lo = Math.round(meas.freq[0]);
+    const hi = meas.freq[meas.freq.length - 1];
+    const hiStr = hi >= 1000 ? `${(hi / 1000).toFixed(hi >= 10000 ? 0 : 1)} ${L("кГц", "kHz")}` : `${Math.round(hi)} ${L("Гц", "Hz")}`;
+    const ph = meas.phase && meas.phase.length > 0 ? L("с фазой", "with phase") : L("без фазы", "no phase");
+    return `${lo} ${L("Гц", "Hz")} – ${hiStr} · ${ph}`;
+  };
+
+  const issueCount = () => {
+    const findings = s()?.analysis?.findings;
+    if (!findings) return 0;
+    return findings.filter((f) => f.severity === "Warning" || f.severity === "Error").length;
+  };
+
+  return (
+    <Show when={band()}>
+      {(b) => (
+        <div class="right-panel-section">
+          <div class="rp-section-header">
+            <span class="right-panel-title">{L("Замер", "Measurement")}</span>
+            <div class="rp-header-actions">
+              <button
+                type="button"
+                class={`tb-btn tb-btn-sm ${!m() ? "primary" : ""}`}
+                onClick={() => handleImportMeasurement(b().id)}
+                title={L("Импортировать файл измерения (.txt, .frd)", "Import a measurement file (.txt, .frd)")}
+              >{L("Импорт", "Import")}</button>
+              <button
+                type="button"
+                class="tb-btn tb-btn-sm"
+                onClick={() => setShowMergeDialog(true)}
+                title={s()?.mergeSource
+                  ? L("Изменить параметры слияния NF + FF", "Edit NF + FF merge settings")
+                  : L("Слияние ближнего и дальнего поля (NF + FF)", "Near-field + far-field merge (NF + FF)")}
+              >{s()?.mergeSource ? L("Слияние •", "Merge •") : L("Слияние", "Merge")}</button>
+            </div>
+          </div>
+
+          <div class="rp-section-body">
+            <Show when={m()} fallback={
+              <div class="meas-empty-card">{L("Нет замера — расчёт по целевой кривой", "No measurement — target-only design")}</div>
+            }>
+              {(meas) => (
+                <div class="meas-card">
+                  <div class="meas-card-top">
+                    <div class="meas-file-info" title={b().measurementFile ?? meas().source_path ?? meas().name}>
+                      <span class="meas-file-name">{meas().name}</span>
+                      <span class="meas-file-meta">{spanText()}</span>
+                    </div>
+                    <button
+                      type="button"
+                      class="meas-clear-btn"
+                      onClick={() => clearBandMeasurement(b().id)}
+                      aria-label={L("Убрать замер из полосы", "Clear band measurement")}
+                      title={L("Убрать замер из полосы", "Clear band measurement")}
+                    >×</button>
+                  </div>
+                  <div class="meas-card-controls">
+                    <Show when={meas().phase && meas().phase!.length > 0}>
+                      <label
+                        class="meas-delay-toggle"
+                        title={s()?.distance_meters != null
+                          ? L(`Компенсировать задержку распространения (${s()!.distance_meters!.toFixed(2)} м)`,
+                              `Compensate propagation delay (${s()!.distance_meters!.toFixed(2)} m)`)
+                          : L("Компенсировать задержку распространения", "Compensate propagation delay")}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={s()?.delay_removed ?? false}
+                          onChange={(e) => {
+                            const el = e.currentTarget;
+                            const id = b().id;
+                            void toggleBandMeasurementDelay(id).finally(() => {
+                              const cur = appState.bands.find((x) => x.id === id);
+                              el.checked = cur?.settings?.delay_removed ?? false;
+                            });
+                          }}
+                        />
+                        <span>{L("Задержка", "Delay")} {((s()?.delay_seconds ?? 0) * 1000).toFixed(2)} {L("мс", "ms")}</span>
+                      </label>
+                    </Show>
+                    <button
+                      type="button"
+                      class={`tb-btn tb-btn-sm meas-analysis-btn ${issueCount() > 0 ? "has-warn" : ""}`}
+                      onClick={() => openOrRunBandAnalysis(b().id)}
+                      title={L("Открыть результаты анализа замера и рекомендации", "Open measurement analysis and recommendations")}
+                    >
+                      {issueCount() > 0
+                        ? L(`Анализ (${issueCount()} ⚠)`, `Analysis (${issueCount()} ⚠)`)
+                        : s()?.analysis
+                          ? L("Анализ ✓", "Analysis ✓")
+                          : L("Анализ…", "Analyze…")}
+                    </button>
+                  </div>
+                </div>
+              )}
+            </Show>
+          </div>
+        </div>
+      )}
+    </Show>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// 2. Target Section (Цель + Полки + ФВЧ/ФНЧ)
+// ---------------------------------------------------------------------------
+
+function TargetSection() {
   const band = () => activeBand();
   const target = () => band()?.target;
   const enabled = () => band()?.targetEnabled ?? false;
   const inverted = () => band()?.inverted ?? false;
   const bandId = () => band()?.id;
-
-  // PEQ Auto-Fit moved to peq-optimize.ts + PeqSidebar.tsx (b82.06)
 
   async function handleExportTarget() {
     const b = band();
@@ -177,7 +347,7 @@ function FiltersTab() {
     try {
       const [freq, response] = await invoke<[number[], { magnitude: number[] }]>(
         "evaluate_target_standalone",
-        { target: b.target, nPoints: 512, fMin: 10, fMax: 24000 }
+        { target: b.target, nPoints: 512, fMin: 10, fMax: 24000 },
       );
       const dir = projectDir();
       if (dir) await invoke("ensure_dir", { path: `${dir}/target` }).catch(() => {});
@@ -190,109 +360,225 @@ function FiltersTab() {
       if (!filePath) return;
       await invoke("export_target_txt", { freq, magnitude: response.magnitude, path: filePath });
     } catch (e) {
-      // b141.105 (§5.19): the failure only reached the console.
       console.error("Export target failed:", e);
       showToast(L(`Не удалось экспортировать цель: ${e}`, `Target export failed: ${e}`), "warn");
     }
   }
 
+  function toggleLowShelf() {
+    const id = bandId();
+    const cur = target()?.low_shelf ?? null;
+    if (!id) return;
+    if (cur) {
+      lastLowShelf.set(id, { ...cur });
+      setBandLowShelf(id, null);
+    } else {
+      setBandLowShelf(id, lastLowShelf.get(id) ?? { freq_hz: 100, gain_db: 3.0, q: 0.71 });
+    }
+  }
+
+  function toggleHighShelf() {
+    const id = bandId();
+    const cur = target()?.high_shelf ?? null;
+    if (!id) return;
+    if (cur) {
+      lastHighShelf.set(id, { ...cur });
+      setBandHighShelf(id, null);
+    } else {
+      setBandHighShelf(id, lastHighShelf.get(id) ?? { freq_hz: 4000, gain_db: -2.0, q: 0.71 });
+    }
+  }
+
   return (
-    <Show when={band()} fallback={<p class="meas-empty">{L("Нет активной полосы. Выберите вкладку полосы выше.", "No active band. Select a band tab above.")}</p>}>
-      <div class="filters-row">
-        {/* General */}
-        <div class="filter-block">
-          <div class="fb-header">
-            <span class="fb-title">{L("Общие", "General")}</span>
+    <div class="right-panel-section">
+      <div class="rp-section-header">
+        <span class="right-panel-title">{L("Цель", "Target")}</span>
+        <Show when={band()}>
+          <div class="rp-header-actions">
             <button
+              type="button"
+              class="tb-btn tb-btn-sm"
+              onClick={handleExportTarget}
+              title={L("Сохранить кривую цели в текстовый файл REW (.txt)", "Save the target curve to a REW text file (.txt)")}
+            >{L("Экспорт .txt", "Export .txt")}</button>
+            <button
+              type="button"
               class={`fb-toggle ${enabled() ? "on" : ""}`}
               onClick={() => { const id = bandId(); if (id) toggleBandTarget(id); }}
               aria-pressed={enabled()}
               title={L("Включить/выключить цель для этой полосы", "Turn this band's target on/off")}
             >{enabled() ? L("Вкл", "On") : L("Выкл", "Off")}</button>
           </div>
-          <div class="fb-row">
-            <label class="fb-label" for="cp-preset">{L("Пресет", "Preset")}</label>
-            {/* b141.105 (§5.6): controlled — shows the preset the band's curve
-                matches («Свой» otherwise). Uncontrolled, it always showed
-                «Плоский», carried one band's choice to the next, and picking
-                the option it showed did nothing. */}
-            <select
-              id="cp-preset"
-              class="fb-select"
-              value={presetOfTarget(target())}
-              onChange={(e) => {
-                const v = e.currentTarget.value as PresetName;
-                const id = bandId();
-                if (id && v !== "custom") setBandPreset(id, v);
-                e.currentTarget.value = presetOfTarget(target());
-              }}
-            >
-              <option value="flat">{L("Плоский", "Flat")}</option>
-              <option value="harman">Harman</option>
-              <option value="bk">B&K</option>
-              <option value="custom" disabled>{L("Свой", "Custom")}</option>
-            </select>
-          </div>
-          <div class="fb-row">
-            <label class="fb-label">{L("Уровень", "Level")}</label>
-            <NumberInput
-              value={target()?.reference_level_db ?? 0}
-              onChange={(v) => { const id = bandId(); if (id) setBandReferenceLevel(id, v); }}
-              min={-20} max={20} step={0.5} unit={L("дБ", "dB")} label={L("Уровень цели", "Target level")}
-            />
-          </div>
-          <div class="fb-row">
-            <label class="fb-label">{L("Наклон", "Tilt")}</label>
-            <NumberInput
-              value={target()?.tilt_db_per_octave ?? 0}
-              onChange={(v) => { const id = bandId(); if (id) setBandTilt(id, v); }}
-              min={-6} max={6} step={0.1} unit={L("дБ/окт", "dB/oct")} label={L("Наклон цели", "Target tilt")}
-            />
-          </div>
-          <div class="fb-row">
-            <label class="fb-label">{L("Инверсия", "Polarity")}</label>
-            <button
-              class={`fb-toggle invert-toggle ${inverted() ? "on" : ""}`}
-              onClick={() => { const id = bandId(); if (id) toggleBandInverted(id); }}
-              aria-pressed={inverted()}
-              title={L("Инверсия полярности (NOR — нормальная, INV — инвертированная)", "Polarity (NOR — normal, INV — inverted)")}
-            >{inverted() ? "INV" : "NOR"}</button>
-          </div>
-        </div>
-
-        {/* b141.146: the same wired block the Σ cards render */}
-        <BandFilterBlock bandId={bandId()!} side="hp" />
-        <BandFilterBlock bandId={bandId()!} side="lp" />
-
-        {/* Export Target — rightmost in the row */}
-        <button class="tb-btn tb-btn-sm" style={{ "align-self": "flex-start", "margin-left": "auto" }} onClick={handleExportTarget}
-          title={L("Сохранить кривую цели в текстовый файл REW", "Save the target curve to a REW text file")}>
-          {L("Экспорт цели", "Export target")}
-        </button>
+        </Show>
       </div>
-    </Show>
+
+      <div class="rp-section-body">
+        <Show when={band()} fallback={<p class="meas-empty">{L("Выберите вкладку полосы выше.", "Select a band tab above.")}</p>}>
+          <div class="filters-row">
+            {/* Shaping & General */}
+            <div class="filter-block">
+              <div class="fb-row">
+                <label class="fb-label fb-label-wide" for="cp-preset">{L("Пресет", "Preset")}</label>
+                <select
+                  id="cp-preset"
+                  class="fb-select"
+                  value={presetOfTarget(target())}
+                  onChange={(e) => {
+                    const v = e.currentTarget.value as PresetName;
+                    const id = bandId();
+                    if (id && v !== "custom") setBandPreset(id, v);
+                    e.currentTarget.value = presetOfTarget(target());
+                  }}
+                >
+                  <option value="flat">{L("Плоский", "Flat")}</option>
+                  <option value="harman">{L("Harman (−0.4 дБ/окт)", "Harman (−0.4 dB/oct)")}</option>
+                  <option value="bk">{L("B&K (−1.0 дБ/окт)", "B&K (−1.0 dB/oct)")}</option>
+                  <option value="custom" disabled>{L("Свой", "Custom")}</option>
+                </select>
+              </div>
+              <div class="fb-row">
+                <label class="fb-label fb-label-wide">{L("Уровень", "Level")}</label>
+                <NumberInput
+                  value={target()?.reference_level_db ?? 0}
+                  onChange={(v) => { const id = bandId(); if (id) setBandReferenceLevel(id, v); }}
+                  min={-20} max={20} step={0.5} unit={L("дБ", "dB")} label={L("Уровень цели", "Target level")}
+                />
+                <button
+                  type="button"
+                  style={{ "margin-left": "auto" }}
+                  class={`fb-toggle invert-toggle ${inverted() ? "on" : ""}`}
+                  onClick={() => { const id = bandId(); if (id) toggleBandInverted(id); }}
+                  aria-pressed={inverted()}
+                  title={L("Полярность полосы (NOR — нормальная, INV — инвертированная; пишется в WAV)", "Band polarity (NOR — normal, INV — inverted; written to WAV)")}
+                >{inverted() ? "INV" : "NOR"}</button>
+              </div>
+              <div class="fb-row">
+                <label class="fb-label fb-label-wide">{L("Наклон", "Tilt")}</label>
+                <NumberInput
+                  value={target()?.tilt_db_per_octave ?? 0}
+                  onChange={(v) => { const id = bandId(); if (id) setBandTilt(id, v); }}
+                  min={-6} max={6} step={0.1} unit={L("дБ/окт", "dB/oct")} label={L("Наклон цели", "Target tilt")}
+                />
+              </div>
+              <div class="fb-row fb-shelves-toggle-row">
+                <label class="fb-label fb-label-wide">{L("Полки", "Shelves")}</label>
+                <div class="shelf-pills">
+                  <button
+                    type="button"
+                    class={`fb-toggle ${target()?.low_shelf ? "on" : ""}`}
+                    aria-pressed={!!target()?.low_shelf}
+                    aria-label={L("НЧ-полка цели", "Target low shelf")}
+                    title={L("Низкочастотная полка целевой кривой", "Target low-frequency shelf")}
+                    onClick={toggleLowShelf}
+                  >{L("НЧ-полка", "Low shelf")}</button>
+                  <button
+                    type="button"
+                    class={`fb-toggle ${target()?.high_shelf ? "on" : ""}`}
+                    aria-pressed={!!target()?.high_shelf}
+                    aria-label={L("ВЧ-полка цели", "Target high shelf")}
+                    title={L("Высокочастотная полка целевой кривой", "Target high-frequency shelf")}
+                    onClick={toggleHighShelf}
+                  >{L("ВЧ-полка", "High shelf")}</button>
+                </div>
+              </div>
+
+              <Show when={target()?.low_shelf}>
+                {(ls) => (
+                  <TargetShelfRow
+                    title={L("НЧ", "LS")}
+                    shelf={ls()}
+                    minHz={10}
+                    maxHz={4000}
+                    onChange={(next) => { const id = bandId(); if (id) setBandLowShelf(id, next); }}
+                  />
+                )}
+              </Show>
+              <Show when={target()?.high_shelf}>
+                {(hs) => (
+                  <TargetShelfRow
+                    title={L("ВЧ", "HS")}
+                    shelf={hs()}
+                    minHz={200}
+                    maxHz={F_MAX_WORK}
+                    onChange={(next) => { const id = bandId(); if (id) setBandHighShelf(id, next); }}
+                  />
+                )}
+              </Show>
+            </div>
+
+            {/* Project-wide nested crossovers toggle + crossover sections (shared with SumStrip) */}
+            <NestedCrossoversToggle showWarning={true} />
+            <BandFilterBlock bandId={bandId()!} side="hp" />
+            <BandFilterBlock bandId={bandId()!} side="lp" />
+          </div>
+        </Show>
+      </div>
+    </div>
+  );
+}
+
+function TargetShelfRow(props: {
+  title: string;
+  shelf: ShelfConfig;
+  minHz: number;
+  maxHz: number;
+  onChange: (next: ShelfConfig) => void;
+}) {
+  const s = () => props.shelf;
+  return (
+    <div class="target-shelf-editor">
+      <span class="shelf-tag">{props.title}</span>
+      <NumberInput
+        value={s().freq_hz}
+        onChange={(v) => props.onChange({ freq_hz: v, gain_db: s().gain_db, q: s().q })}
+        min={props.minHz} max={props.maxHz} step={10} freqMode unit={L("Гц", "Hz")}
+        label={`${props.title}: ${L("частота", "frequency")}`}
+      />
+      <NumberInput
+        value={s().gain_db}
+        onChange={(v) => props.onChange({ freq_hz: s().freq_hz, gain_db: v, q: s().q })}
+        min={-24} max={24} step={0.5} precision={1} unit={L("дБ", "dB")}
+        label={`${props.title}: ${L("усиление", "gain")}`}
+      />
+      <NumberInput
+        value={s().q}
+        onChange={(v) => props.onChange({ freq_hz: s().freq_hz, gain_db: s().gain_db, q: v })}
+        min={0.1} max={5.0} step={0.05} precision={2} unit="Q"
+        label={`${props.title}: Q`}
+      />
+    </div>
   );
 }
 
 // ---------------------------------------------------------------------------
-// BandFilterBlock — one band's HP or LP, wired to the store
+// BandFilterBlock — one band's HP or LP, wired to the store (shared with Σ)
 // ---------------------------------------------------------------------------
 
-/** b141.146: a band's high-pass or low-pass section with its link, partner
- *  and store setters. The band panel and the Σ cards under the plot render
- *  this one block, so a crossover has a single editor and a single rule set. */
-export function BandFilterBlock(props: { bandId: string; side: "hp" | "lp"; title?: string }) {
-  const idx = () => appState.bands.findIndex((b) => b.id === props.bandId);
+export function BandFilterBlock(props: {
+  bandId: string;
+  side: "hp" | "lp";
+  title?: string;
+  /** On Σ SumStrip merged crossover cards (`band[i]` LP ↔ `band[i+1]` HP),
+   *  the id of `band[i+1]` so the card exposes its HP subsonic protection
+   *  checkbox and nested HP sections directly on Σ. */
+  mergedNextBandId?: string;
+}) {
+  const idx = createMemo(() => appState.bands.findIndex((b) => b.id === props.bandId));
   const band = () => appState.bands[idx()];
   const isHp = () => props.side === "hp";
   const isLast = () => idx() >= appState.bands.length - 1;
   const config = () => (isHp() ? band()?.target.high_pass : band()?.target.low_pass);
-  // HP: linked when the previous band links to this one; LP: this band links on.
+  const clonedConfig = createMemo(() => cloneFilterConfig(config()));
   const linked = () => (isHp() ? isBandLinkedFromPrev(props.bandId) : band()?.linkedToNext ?? false);
-  const partner = () => {
+  const partner = createMemo(() => {
     if (!linked()) return null;
     return cloneFilterConfig(isHp() ? appState.bands[idx() - 1]?.target.low_pass : appState.bands[idx() + 1]?.target.high_pass);
-  };
+  });
+  const mergedNextHp = createMemo(() => {
+    if (!props.mergedNextBandId) return null;
+    const nb = appState.bands.find((b) => b.id === props.mergedNextBandId);
+    return cloneFilterConfig(nb?.target.high_pass ?? null);
+  });
   const memo = () => (isHp() ? lastHP : lastLP);
   const set = (c: FilterConfig | null) => (isHp() ? setBandHighPass(props.bandId, c) : setBandLowPass(props.bandId, c));
   const fresh = (): FilterConfig => (isHp()
@@ -303,12 +589,13 @@ export function BandFilterBlock(props: { bandId: string; side: "hp" | "lp"; titl
     <FilterBlock
       title={props.title ?? (isHp() ? L("ФВЧ", "HP") : L("ФНЧ", "LP"))}
       isHighPass={isHp()}
-      config={cloneFilterConfig(config())}
+      config={clonedConfig()}
       linked={linked()}
       partner={partner()}
+      linkedHpConfig={mergedNextHp()}
+      onLinkedHpChange={props.mergedNextBandId ? (hp) => setBandHighPass(props.mergedNextBandId!, hp) : undefined}
       canLink={!isHp() && !isLast()}
       onLinkToggle={isHp() ? undefined : () => toggleBandLinked(props.bandId)}
-      nestedRow={!isHp() && linked()}
       onToggle={() => {
         const cur = cloneFilterConfig(config());
         if (cur) {
@@ -323,25 +610,24 @@ export function BandFilterBlock(props: { bandId: string; side: "hp" | "lp"; titl
   );
 }
 
-// b140.7.13/b140.8.2: Slope ↔ Order helpers extracted to lib/slope.ts for testing.
-
 // ---------------------------------------------------------------------------
 // FilterBlock (HP / LP)
 // ---------------------------------------------------------------------------
 
 interface FilterBlockProps {
   title: string;
-  config: import("../lib/types").FilterConfig | null;
-  linked?: boolean; // связь активна
-  canLink?: boolean; // можно переключать связь (для LP — если не последняя полоса)
-  onLinkToggle?: () => void; // callback переключения связи
+  config: FilterConfig | null;
+  linked?: boolean;
+  canLink?: boolean;
+  onLinkToggle?: () => void;
   onToggle: () => void;
-  onChange: (c: import("../lib/types").FilterConfig) => void;
-  isHighPass?: boolean; // b138: subsonic-protect UI for Gaussian HP; b141.111: ring of an HP
-  partner?: import("../lib/types").FilterConfig | null; // b141.110: the linked filter on the other side
-  nestedRow?: boolean; // b141.134: the «Вложенные» checkbox, beside the link
+  onChange: (c: FilterConfig) => void;
+  isHighPass?: boolean;
+  partner?: FilterConfig | null;
+  /** Linked high-pass on the right side of a merged Σ crossover card. */
+  linkedHpConfig?: FilterConfig | null;
+  onLinkedHpChange?: (c: FilterConfig) => void;
 }
-
 
 const NESTED_TITLE = () => L("Вложенные кроссоверы: разветвление от центрального раздела. "
   + "Полоса получает ещё и ФНЧ/ФВЧ соседних разделов и не пролезает в полосу через одну, сумма остаётся ровной. "
@@ -353,6 +639,42 @@ const NESTED_NEEDS = () => L("Нужна цепочка минимум из дв
   + "Butterworth, Bessel, «Произвольный Q» и «1 − H» не складываются в единицу как произведение.",
   "Needs a chain of at least two linked Lin-φ crossovers, Linkwitz-Riley (12 dB/oct and up) or Gaussian. "
   + "Butterworth, Bessel, “Custom Q” and “1 − H” do not multiply to unity.");
+
+export function NestedCrossoversToggle(props: { showWarning?: boolean; compact?: boolean }) {
+  const locked = () => !nestedCrossovers() && !hasNestableRun(appState.bands);
+  const inactive = () => nestedCrossovers() && !hasNestableRun(appState.bands);
+  const title = () => {
+    if (locked()) return `${NESTED_TITLE()} ${NESTED_NEEDS()}`;
+    if (inactive()) return `${L("Не действует.", "Inactive.")} ${NESTED_NEEDS()}`;
+    return NESTED_TITLE();
+  };
+  const toggle = () => { if (!locked()) setNestedCrossovers(!nestedCrossovers()); };
+
+  return (
+    <div class={props.compact ? "nested-xo-compact" : "nested-xo-bar"}>
+      <span
+        class={`fb-checkbox ${inactive() ? "nested-xo-inactive" : ""}`}
+        title={title()}
+        style={{ opacity: locked() ? 0.5 : 1, "margin-left": 0, "flex-shrink": 0 }}
+        role="checkbox"
+        tabIndex={0}
+        aria-checked={nestedCrossovers()}
+        aria-disabled={locked()}
+        aria-label={L("Вложенные кроссоверы", "Nested crossovers")}
+        onKeyDown={checkboxKeys(toggle)}
+        onClick={toggle}
+      >
+        <span class={`fb-check-box ${nestedCrossovers() ? "checked" : ""}`} />
+        <span class="fb-check-label">{props.compact ? L("Вложенные", "Nested") : L("Вложенные разделы (проект)", "Nested crossovers (project)")}</span>
+      </span>
+      <Show when={props.showWarning && inactive()}>
+        <span class="fb-ring nested-xo-inline-warn" title={`${L("Не действует.", "Inactive.")} ${NESTED_NEEDS()}`}>
+          <span class="warn">{L("Не действует.", "Inactive.")} {NESTED_NEEDS()}</span>
+        </span>
+      </Show>
+    </div>
+  );
+}
 
 const COMPLEMENT = "Complement";
 const COMPLEMENT_TITLE = () => L("1 − H: этот фильтр — дополнение связанного «Произвольного Q» (та же частота, порядок и Q), "
@@ -367,56 +689,96 @@ function FilterBlock(props: FilterBlockProps) {
   const isGaussian = () => c()?.filter_type === "Gaussian";
   const isCustom = () => c()?.filter_type === "Custom";
 
-  /** Build a full FilterConfig from the current config, overriding specific
-   *  fields. Cloning first via `cloneFilterConfig` breaks the SolidJS store
-   *  proxy reference so the subsequent spread of `overrides` is safe.
-   *  b140.15.3: null-guard added — `c()` can be null when the band has no
-   *  filter on this slot; the legacy code crashed with TypeError on `c()!`,
-   *  the post-b140.11 unaware code returned a malformed object. Now it
-   *  throws an explicit Error that the caller (always an onClick / onChange
-   *  handler inside a Show-when block) should never reach. */
-  const withOverride = (overrides: Partial<import("../lib/types").FilterConfig>): import("../lib/types").FilterConfig => {
+  const withOverride = (overrides: Partial<FilterConfig>): FilterConfig => {
     const cur = c();
     if (!cur) throw new Error("withOverride called with null FilterConfig — caller must guard on c() first");
     return { ...cloneFilterConfig(cur), ...overrides };
   };
 
-  // b141.110: «1 − H» is a type of its own in the dropdown — the section is
-  // the complement of the linked «Произвольный Q», not the filter it mirrors.
   const isComp = () => !!c()?.complementary;
   const canComp = () => complementPartnerOk(props.partner);
 
-  // b141.111: how long this section rings (to −60 / −100 dB) at the export
-  // rate — the crossover counterpart of the PEQ «мс» column.
-  const [ring] = createResource(
+  // High-pass governing subsonic protection: either this card itself (HP) or
+  // the linked right-band HP on a merged Σ crossover card.
+  const subsonicHp = () => (props.isHighPass ? c() : (props.linkedHpConfig ?? null));
+  const showSubsonic = () => subsonicHp()?.filter_type === "Gaussian";
+  const toggleSubsonic = () => {
+    const hp = subsonicHp();
+    if (!hp || hp.freq_hz <= 40) return;
+    const nextVal = !(hp.subsonic_protect === true);
+    if (props.isHighPass) {
+      props.onChange(withOverride({ subsonic_protect: nextVal }));
+    } else if (props.linkedHpConfig && props.onLinkedHpChange) {
+      props.onLinkedHpChange({ ...cloneFilterConfig(props.linkedHpConfig), subsonic_protect: nextVal });
+    }
+  };
+
+  // Synchronous cached section-ring lookup keyed by primitive string: zero IPC
+  // when nothing in the filter or sample rate changed, zero post-render pop-in.
+  const ringKey = () => {
+    const cur = c();
+    if (!cur) return null;
+    const sr = exportSampleRate();
+    return `${props.isHighPass ? "hp" : "lp"}|${sr}|${JSON.stringify(cloneFilterConfig(cur))}`;
+  };
+  const ring = useCachedIpc(
+    ringKey,
+    sectionRingCache,
+    sectionRingInFlight,
     () => {
-      const cur = c();
-      if (!cur) return false;
-      const config = cloneFilterConfig(cur);
-      return { config, isLowPass: !props.isHighPass, sampleRate: exportSampleRate(), key: JSON.stringify(config) };
+      const cur = cloneFilterConfig(c()!);
+      return invoke<SectionRing>("compute_section_ring", {
+        config: cur,
+        isLowPass: !props.isHighPass,
+        sampleRate: exportSampleRate(),
+      });
     },
-    (src) => invoke<SectionRing>("compute_section_ring",
-      { config: src.config, isLowPass: src.isLowPass, sampleRate: src.sampleRate }).catch(() => null),
   );
   const halfFileMs = () => exportTaps() / 2 / exportSampleRate() * 1000;
-  // Off with nothing to nest: locked, with the reason. On: can always be turned off.
-  const nestedLocked = () => !nestedCrossovers() && !hasNestableRun(appState.bands);
-  const nestedTitle = () => (nestedLocked() ? `${NESTED_TITLE()} ${NESTED_NEEDS()}` : NESTED_TITLE());
-  const toggleNested = () => { if (!nestedLocked()) setNestedCrossovers(!nestedCrossovers()); };
   const ringTooLong = () => { const r = ring(); return !!r && ringTooLongFor(r, !!c()?.linear_phase, halfFileMs()); };
+
+  const metaLine = (): { text: string; title: string } | null => {
+    const cur = c();
+    if (!cur) return null;
+    if (props.linkedHpConfig) {
+      const parts: string[] = [];
+      if (cur.linear_phase && cur.nested?.length) {
+        parts.push(`+ ${L("ФНЧ", "LP")} ${cur.nested.map((n) => Math.round(n.freq_hz)).join(", ")} ${L("Гц", "Hz")}`);
+      }
+      if (props.linkedHpConfig.linear_phase && props.linkedHpConfig.nested?.length) {
+        parts.push(`+ ${L("ФВЧ", "HP")} ${props.linkedHpConfig.nested.map((n) => Math.round(n.freq_hz)).join(", ")} ${L("Гц", "Hz")}`);
+      }
+      if (parts.length > 0) return { text: parts.join(" · "), title: NESTED_TITLE() };
+    } else if (cur.nested?.length) {
+      return {
+        text: `+ ${props.title} ${cur.nested.map((n) => Math.round(n.freq_hz)).join(", ")} ${L("Гц", "Hz")}`,
+        title: NESTED_TITLE(),
+      };
+    }
+    if (isComp()) {
+      return {
+        text: L(`= 1 − соседний: Q ${(cur.q ?? 0.707).toFixed(2)}, ${orderToSlope("Custom", cur.order)} дБ/окт, лин. фаза`,
+          `= 1 − neighbour: Q ${(cur.q ?? 0.707).toFixed(2)}, ${orderToSlope("Custom", cur.order)} dB/oct, lin phase`),
+        title: COMPLEMENT_TITLE(),
+      };
+    }
+    if (isCustom()) {
+      return { text: customQHint(), title: customQHint() };
+    }
+    return null;
+  };
 
   return (
     <div class={`filter-block ${props.linked ? "fb-linked" : ""}`}>
       <div class="fb-header">
         <span class="fb-title">
           {props.title}
-          {/* Кликабельная кнопка link (для LP) или read-only индикатор (для HP) */}
           <Show when={props.canLink && props.onLinkToggle}>
             <button
               class={`fb-link-btn ${props.linked ? "on" : ""}`}
               onClick={(e) => { e.stopPropagation(); props.onLinkToggle!(); }}
               title={props.linked ? L("Отвязать от следующей полосы", "Unlink from the next band") : L("Связать со следующей полосой", "Link to the next band")}
-            >{/* b141.116: unlinked = a broken chain, dimmed — not the same icon in red */}
+            >
               <Show when={props.linked} fallback={
                 <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="var(--text-secondary)" stroke-width="2.5" stroke-linecap="round"><path d="m18.84 12.25 1.72-1.71a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="m5.17 11.75-1.71 1.71a5 5 0 0 0 7.07 7.07l1.71-1.71"/><path d="M8 2v3M2 8h3M16 19v3M19 16h3"/></svg>
               }>
@@ -453,8 +815,7 @@ function FilterBlock(props: FilterBlockProps) {
                   return;
                 }
                 const ft = v as FilterType;
-                if (ft === c()!.filter_type && !isComp()) return; // guard: SolidJS/WebKit programmatic set
-                // b138: subsonic-protect auto-on for Gaussian HP, dropped otherwise.
+                if (ft === c()!.filter_type && !isComp()) return;
                 const subsonic = ft === "Gaussian" && props.isHighPass ? true : null;
                 if (ft === "Gaussian") {
                   props.onChange(withOverride({ filter_type: ft, shape: c()!.shape ?? 1.0, q: null, subsonic_protect: subsonic, complementary: false }));
@@ -466,7 +827,6 @@ function FilterBlock(props: FilterBlockProps) {
               }}
             >
               {FILTER_TYPE_ORDER.map((t) => <option value={t}>{FILTER_TYPE_LABEL[t]}</option>)}
-              {/* Always in the DOM (a <Show> inside <select> races the value binding). */}
               <option value={COMPLEMENT} hidden={!props.linked && !isComp()} disabled={!canComp() && !isComp()}
                 title={COMPLEMENT_TITLE()}>{L("1 − H (вычитание)", "1 − H (subtractive)")}</option>
             </select>
@@ -522,9 +882,14 @@ function FilterBlock(props: FilterBlockProps) {
               />
             </div>
           </Show>
-          <Show when={!isComp()}>
+          <Show when={isComp()}>
             <div class="fb-row">
-              <label class="fb-label"></label>
+              <label class="fb-label">{L("Крутизна", "Slope")}</label>
+              <span class="fb-comp-readonly">1 − H (Lin-φ)</span>
+            </div>
+          </Show>
+          <div class="fb-row fb-checks-row">
+            <Show when={!isComp()}>
               <span class="fb-checkbox" title={L("Линейная фаза (только АЧХ, без поворота фазы)", "Linear phase (magnitude only, no phase rotation)")}
                 role="checkbox" tabIndex={0} aria-checked={c()!.linear_phase}
                 aria-label={`${props.title}: ${L("линейная фаза", "linear phase")}`}
@@ -533,141 +898,166 @@ function FilterBlock(props: FilterBlockProps) {
                 <span class={`fb-check-box ${c()!.linear_phase ? "checked" : ""}`} />
                 <span class="fb-check-label">Lin-φ</span>
               </span>
-            </div>
-          </Show>
-          <Show when={props.nestedRow}>
-            <div class="fb-row">
-              <label class="fb-label"></label>
-              <span class="fb-checkbox" title={nestedTitle()} style={{ opacity: nestedLocked() ? 0.5 : 1 }}
-                role="checkbox" tabIndex={0} aria-checked={nestedCrossovers()} aria-disabled={nestedLocked()}
-                aria-label={L("Вложенные кроссоверы", "Nested crossovers")}
-                onKeyDown={checkboxKeys(toggleNested)}
-                onClick={toggleNested}>
-                <span class={`fb-check-box ${nestedCrossovers() ? "checked" : ""}`} />
-                <span class="fb-check-label">{L("Вложенные", "Nested")}</span>
-              </span>
-            </div>
-            {/* b141.135: left on after the chain broke, it would do nothing in silence */}
-            <Show when={nestedCrossovers() && !hasNestableRun(appState.bands)}>
-              <div class="fb-ring"><div class="warn">{L("Не действует.", "Inactive.")} {NESTED_NEEDS()}</div></div>
             </Show>
-          </Show>
-          <Show when={c()?.nested?.length}>
-            <div class="fb-hint" title={NESTED_TITLE()}>
-              + {props.title} {c()!.nested!.map((n) => Math.round(n.freq_hz)).join(", ")} {L("Гц", "Hz")}
-            </div>
-          </Show>
-          <Show when={isComp()}>
-            <div class="fb-hint" title={COMPLEMENT_TITLE()}>
-              {L(`= 1 − соседний: Q ${(c()!.q ?? 0.707).toFixed(2)}, ${orderToSlope("Custom", c()!.order)} дБ/окт, линейная фаза`,
-                `= 1 − neighbour: Q ${(c()!.q ?? 0.707).toFixed(2)}, ${orderToSlope("Custom", c()!.order)} dB/oct, linear phase`)}
-            </div>
-          </Show>
-        </div>
-        <Show when={isCustom() && !isComp()}>
-          <div class="fb-hint">{customQHint()}</div>
-        </Show>
-        <Show when={ring()}>
-          {(r) => (
-            <div class="fb-ring" title={ringTitle(r(), c()!.linear_phase, exportSampleRate(), halfFileMs())}>
-              {ringLabel(r(), c()!.linear_phase)}
-              <Show when={c()!.linear_phase}>
-                <Show when={preRingMargin(r(), preRingPeakSpl())}>
-                  {(m) => <div class={`fb-prering ${m().verdict}`} title={preRingTitle(m(), r(), preRingPeakSpl())}>{preRingLabel(m())}</div>}
-                </Show>
-              </Show>
-              <Show when={ringTooLong()}>
-                <div class="warn">{ringWarning(halfFileMs())}</div>
-              </Show>
-            </div>
-          )}
-        </Show>
-        <Show when={props.isHighPass && isGaussian()}>
-          <div class="subsonic-protect-row">
-            <label
-              title={c()!.freq_hz > 40
-                ? L("Минимально-фазовый Butterworth 48 дБ/окт на 3 октавы ниже ФВЧ. Защищает динамик от излишнего хода диффузора в инфразвуке.",
-                  "Min-phase Butterworth 48 dB/oct 3 octaves below the HP. Protects the driver from excess cone travel at infrasound.")
-                : L("Недоступно при ФВЧ ≤ 40 Гц: на 3 октавы ниже защита встала бы под 5 Гц и ничего бы не защищала. Поднимите ФВЧ выше 40 Гц.",
-                  "Unavailable with HP ≤ 40 Hz: 3 octaves below it would sit under 5 Hz and protect nothing. Raise the HP above 40 Hz.")}
-              style={{ display: "flex", "align-items": "center", gap: "6px", cursor: c()!.freq_hz > 40 ? "pointer" : "not-allowed", opacity: c()!.freq_hz > 40 ? 1 : 0.6 }}
-            >
-              <input
-                type="checkbox"
-                checked={c()!.subsonic_protect === true}
-                disabled={c()!.freq_hz <= 40}
-                onChange={() => {
-                  const newValue = !(c()!.subsonic_protect === true);
-                  props.onChange(withOverride({ subsonic_protect: newValue }));
-                }}
-              />
-              <span>{L("Защитный инфразвуковой фильтр", "Subsonic protection filter")}</span>
-            </label>
-            <Show when={c()!.freq_hz <= 40}>
-              <span class="hint" title={L("ФВЧ слишком низко, защита не требуется", "HP too low, no protection needed")}>⊘</span>
-            </Show>
-            <Show when={c()!.subsonic_protect === false && c()!.freq_hz > 40}>
-              <div class="warn">{L("⚠ Защита отключена, риск перегруза диффузора на инфразвуке", "⚠ Protection off, risk of cone overexcursion at infrasound")}</div>
+            <Show when={showSubsonic()}>
+              {(() => {
+                const hp = () => subsonicHp()!;
+                const okFreq = () => hp().freq_hz > 40;
+                const on = () => hp().subsonic_protect === true && okFreq();
+                const offWarn = () => hp().subsonic_protect !== true && okFreq();
+                const subHz = () => Math.round(hp().freq_hz / 8);
+                const tip = () => !okFreq()
+                  ? L("Недоступно при ФВЧ ≤ 40 Гц: на 3 октавы ниже защита встала бы под 5 Гц и ничего бы не защищала. Поднимите ФВЧ выше 40 Гц.",
+                      "Unavailable with HP ≤ 40 Hz: 3 octaves below it would sit under 5 Hz and protect nothing. Raise the HP above 40 Hz.")
+                  : offWarn()
+                    ? L(`⚠ Защита отключена (риск перегруза диффузора на инфразвуке). Включите для мин-фазового Butterworth 48 дБ/окт на ${subHz()} Гц (на 3 октавы ниже ФВЧ).`,
+                        `⚠ Protection off (risk of cone overexcursion at infrasound). Turn on for min-phase Butterworth 48 dB/oct at ${subHz()} Hz (3 octaves below HP).`)
+                    : L(`Защитный инфразвуковой фильтр включён: минимально-фазовый Butterworth 48 дБ/окт на ${subHz()} Гц (на 3 октавы ниже ФВЧ).`,
+                        `Subsonic protection filter on: min-phase Butterworth 48 dB/oct at ${subHz()} Hz (3 octaves below HP).`);
+                return (
+                  <span
+                    class={`fb-checkbox fb-subsonic-check ${offWarn() ? "subsonic-off-warn" : ""}`}
+                    style={{ opacity: okFreq() ? 1 : 0.45, cursor: okFreq() ? "pointer" : "not-allowed" }}
+                    title={tip()}
+                    role="checkbox"
+                    tabIndex={0}
+                    aria-checked={on()}
+                    aria-disabled={!okFreq()}
+                    aria-label={`${props.title}: ${L("защитный инфразвуковой фильтр", "subsonic protection filter")}`}
+                    onKeyDown={checkboxKeys(toggleSubsonic)}
+                    onClick={toggleSubsonic}
+                  >
+                    <span class={`fb-check-box ${on() ? "checked" : ""}`} />
+                    <span class="fb-check-label">
+                      {okFreq()
+                        ? `${L("Защита", "Sub")} ${subHz()}${L("\u00A0Гц", "\u00A0Hz")}${offWarn() ? " ⚠" : ""}`
+                        : `${L("Защита", "Sub")} ⊘`}
+                    </span>
+                  </span>
+                );
+              })()}
             </Show>
           </div>
-        </Show>
+        </div>
+        <div class="fb-meta-slot" title={metaLine()?.title}>
+          {metaLine()?.text ?? "\u00A0"}
+        </div>
+        <div
+          class="fb-ring fb-ring-stable"
+          title={ring()
+            ? `${ringTitle(ring()!, c()!.linear_phase, exportSampleRate(), halfFileMs())}${ringTooLong() ? "\n" + ringWarning(halfFileMs()) : ""}`
+            : undefined}
+        >
+          <div class={`fb-ring-line ${ringTooLong() ? "fb-ring-too-long" : ""}`}>
+            {ring()
+              ? `${ringTooLong() ? "⚠ " : ""}${ringLabel(ring()!, c()!.linear_phase)}`
+              : "\u00A0"}
+          </div>
+          {(() => {
+            const r = ring();
+            if (!r) return <div class="fb-prering fb-prering-idle">{"\u00A0"}</div>;
+            if (!c()!.linear_phase) {
+              return (
+                <div
+                  class="fb-prering fb-prering-min"
+                  title={L("Минимально-фазовый фильтр не создаёт предзвона до пика импульса.", "A minimum-phase filter produces no pre-ringing ahead of the impulse peak.")}
+                >{L("Мин. фаза — без предзвона", "Min-phase — no pre-ring")}</div>
+              );
+            }
+            const m = preRingMargin(r, preRingPeakSpl());
+            if (!m) return <div class="fb-prering fb-prering-idle">{"\u00A0"}</div>;
+            return (
+              <div
+                class={`fb-prering ${m.verdict}`}
+                title={`${preRingLabel(m)}\n${preRingTitle(m, r, preRingPeakSpl())}`}
+              >{preRingLabel(m)}</div>
+            );
+          })()}
+        </div>
       </Show>
     </div>
   );
 }
 
-
 // ---------------------------------------------------------------------------
-// Shared helpers
-// ---------------------------------------------------------------------------
-
-// ---------------------------------------------------------------------------
-// PEQ Tab — migrated from PeqSidebar
+// 3. PEQ Section — unified monochrome list + collapsible fit parameters
 // ---------------------------------------------------------------------------
 
-function PeqTab() {
+function PeqSection() {
   const band = () => activeBand();
   const peqBands = () => band()?.peqBands ?? [];
-  // b141.91: the «Hz» row in «Авто» shows the optimizer's own range (the
-  // floor-trimmed one), refetched when the target, floor or rate changes.
-  const [autoPeqRange] = createResource(
-    () => {
-      const b = band();
-      if (!b?.measurement || peqRangeMode() !== "auto") return false;
-      return { b, key: `${JSON.stringify(b.target)}|${peqFloor()}|${exportSampleRate()}|${b.measurement.freq.length}` };
-    },
-    (src) => peqRangeFor(src.b).catch(() => null),
+  const [optOpen, setOptOpen] = createSignal(false);
+
+  const autoPeqRangeKey = () => {
+    const b = band();
+    const m = b?.measurement;
+    if (!b || !m || peqRangeMode() !== "auto") return null;
+    void m.freq;
+    void m.magnitude;
+    return `${measurementKey(unwrap(m))}|${JSON.stringify(b.target)}|${peqFloor()}|${exportSampleRate()}`;
+  };
+  const autoPeqRange = useCachedIpc(
+    autoPeqRangeKey,
+    peqRangeCache,
+    peqRangeInFlight,
+    () => peqRangeFor(band()!),
+    128,
   );
-  // b141.139: each filter's effect on the decay of measurement × PEQ, through
-  // the ear's filter (Rust). Held while a filter is dragged; tagged with the
-  // filter count so a stale answer is not read against a changed list.
-  const [netDecay] = createResource(
+
+  const netDecayKey = () => {
+    const b = band();
+    const m = b?.measurement;
+    if (!b || !m?.phase || m.phase.length === 0 || peqDragging()) return null;
+    void m.freq;
+    void m.magnitude;
+    void m.phase;
+    const raw = unwrap(m);
+    const phSig = `${raw.phase![0]}:${raw.phase![raw.phase!.length - 1]}`;
+    const peqSig = JSON.stringify(
+      b.peqBands.map((p) => [p.freq_hz, p.gain_db, p.q, p.enabled, p.filter_type ?? "Peaking"]),
+    );
+    return `${measurementKey(raw)}|${phSig}|${exportSampleRate()}|${peqSig}`;
+  };
+  const netDecay = useCachedIpc(
+    netDecayKey,
+    peqNetDecayCache,
+    peqNetDecayInFlight,
     () => {
-      const b = band();
-      const m = b?.measurement;
-      if (!b || !m?.phase || peqDragging()) return false;
-      const raw = unwrap(m);
-      return {
-        freq: raw.freq, magnitude: raw.magnitude, phase: raw.phase!,
-        peqBands: b.peqBands.map((p) => ({ freq_hz: p.freq_hz, gain_db: p.gain_db, q: p.q, enabled: p.enabled, filter_type: p.filter_type ?? "Peaking" })),
+      const b = band()!;
+      const raw = unwrap(b.measurement!);
+      const peqPayload = b.peqBands.map((p) => ({
+        freq_hz: p.freq_hz, gain_db: p.gain_db, q: p.q, enabled: p.enabled, filter_type: p.filter_type ?? "Peaking",
+      }));
+      return invoke<(NetDecay | null)[]>("compute_peq_net_decay", {
+        freq: raw.freq,
+        magnitude: raw.magnitude,
+        phase: raw.phase!,
+        peqBands: peqPayload,
         sampleRate: exportSampleRate(),
-      };
+      }).then((r) => ({ n: peqPayload.length, r }));
     },
-    (a) => invoke<(NetDecay | null)[]>("compute_peq_net_decay", a)
-      .then((r) => ({ n: a.peqBands.length, r }))
-      .catch((e) => { console.warn("[PEQ] net decay:", e); return undefined; }),
+    64,
   );
   const netOf = (i: number): NetDecay | null | undefined => {
-    const nd = netDecay.latest;
+    const nd = netDecay();
     return nd && nd.n === peqBands().length ? nd.r[i] : undefined;
   };
   const [pendingPeqIdx, setPendingPeqIdx] = createSignal<number | null>(null);
 
-  createEffect(() => { peqBands(); setPendingPeqIdx(null); });
+  // Reset pending highlight on band switch or when list is emptied/replaced
+  createEffect(() => {
+    band()?.id;
+    setPendingPeqIdx(null);
+  });
+  createEffect(() => {
+    if (peqBands().length === 0) setPendingPeqIdx(null);
+  });
 
   function handleRemovePeq(idx: number) {
     const b = band();
     if (!b) return;
+    if (pendingPeqIdx() === idx) setPendingPeqIdx(null);
+    else if (pendingPeqIdx() != null && pendingPeqIdx()! > idx) setPendingPeqIdx(pendingPeqIdx()! - 1);
     if (selectedPeqIdx() === idx) setSelectedPeqIdx(null);
     else if (selectedPeqIdx() != null && selectedPeqIdx()! > idx)
       setSelectedPeqIdx(selectedPeqIdx()! - 1);
@@ -679,10 +1069,6 @@ function PeqTab() {
     return b ? peqStale(b) : false;
   };
 
-  /** b141.105 (audit 2026-10-23 §5.8): «От»/«До» of an exclusion zone. A
-   *  value below 20 Hz was dropped while the field kept showing it, and
-   *  От ≥ До went through. Out-of-range input is clamped, a reversed zone
-   *  rejected; the field always ends up showing the model. */
   function commitZone(el: HTMLInputElement, i: number, field: "startHz" | "endHz") {
     const b = band();
     const z = b?.exclusionZones?.[i];
@@ -699,9 +1085,6 @@ function PeqTab() {
     if (c !== Math.round(z[field])) updateExclusionZone(b.id, i, { [field]: c });
   }
 
-  /** b141.107: switching a row to «LT» fills it with a transform for this
-   *  measurement (assumed box f0 at its −3 dB point, Q0 0.707, +6 dB) — a
-   *  peaking filter's 1 kHz / 0 dB read as a box would be meaningless. */
   function setPeqType(i: number, type: PeqFilterType) {
     const bd = band(); if (!bd) return;
     const cur = bd.peqBands[i];
@@ -712,17 +1095,24 @@ function PeqTab() {
     } else updatePeqBand(bd.id, i, { filter_type: type });
   }
 
+  function addManualFilter() {
+    const b = band();
+    if (!b) return;
+    if (pendingPeqIdx() != null) commitPeqBand(b.id, pendingPeqIdx()!);
+    addPeqBand(b.id, { freq_hz: 1000, gain_db: 0, q: 2.0, enabled: true, filter_type: "Peaking" });
+    setPendingPeqIdx(0);
+    setSelectedPeqIdx(0);
+  }
+
   function addLinkwitz() {
     const bd = band(); if (!bd) return;
     if (pendingPeqIdx() != null) commitPeqBand(bd.id, pendingPeqIdx()!);
     const m = bd.measurement;
     addPeqBand(bd.id, linkwitzDefaults(m?.freq ?? null, m?.magnitude ?? null, bd.target.low_pass?.freq_hz ?? 200));
-    setPendingPeqIdx(0); setSelectedPeqIdx(0);
+    setPendingPeqIdx(0);
+    setSelectedPeqIdx(0);
   }
 
-  /** One commit rule for a typed PEQ value — table rows and the «Вручную»
-   *  row alike (§5.9): frequency and Q out of range are rejected, gain is
-   *  clamped to the mode's limits; the field shows the model afterwards. */
   function commitPeqField(el: HTMLInputElement, i: number, field: "freq_hz" | "gain_db" | "q") {
     const bd = band();
     const cur: PeqBand | undefined = bd?.peqBands[i];
@@ -743,9 +1133,6 @@ function PeqTab() {
     }
   }
 
-  // b141.43: shared wheel model — steps accumulate (trackpad), the field must
-  // have been clicked, and a gesture runs as one PEQ interaction: fast chart
-  // update, one undo entry, full rebuild when it ends. Same limits as typing.
   const peqWheel = (idx: () => number, field: "freq_hz" | "gain_db" | "q") => (el: HTMLInputElement) => attachFieldWheel(el, {
     onSteps: (steps, coarse) => {
       const i = idx();
@@ -768,189 +1155,240 @@ function PeqTab() {
     onEnd: () => { if (peqDragging()) { setPeqDragging(false); commitInteraction(); } },
   });
 
+  const optSummary = () => {
+    const parts = [`±${tolerance().toFixed(1)} ${L("дБ", "dB")}`, `≤${maxBands()}`];
+    if (peqSmoothFit()) parts.push(L("без отр.", "smooth"));
+    return parts.join(" · ");
+  };
+
   return (
-    <div
-      class="peq-tab-content"
-      classList={{ "peq-tab-stale": isStale() }}
-    >
-      <Show when={isStale()}>
-        <div class="peq-stale-banner">
-          <span>{L("⚠ PEQ устарел: ", "⚠ PEQ stale: ")}{peqStaleReason(band()!) ?? L("цель изменена", "target changed")}{L(" после последней оптимизации", " since last optimization")}</span>
-          <span style={{ display: "flex", gap: "var(--space-xs)", "justify-content": "flex-end", "flex-wrap": "wrap" }}>
+    <div class="right-panel-section peq-section-root" classList={{ "peq-tab-stale": isStale() }}>
+      <div class="rp-section-header">
+        <span class="right-panel-title">PEQ</span>
+        <Show when={band()}>
+          <div class="rp-header-actions">
             <button
+              type="button"
               class="tb-btn tb-btn-sm"
-              onClick={handleOptimizePeq}
-              disabled={computing() || !band()?.measurement}
-            >{L("Переоптимизировать", "Re-optimize")}</button>
-            <button class="tb-btn tb-btn-sm" onClick={handleClearPeq}>
-              {L("Очистить", "Clear")}
-            </button>
-          </span>
-        </div>
-      </Show>
-
-      {/* Exclusion Zones — yellow */}
-      <Show when={band()?.measurement}>
-        <div class="peq-exclusion-section">
-          <div class="peq-sidebar-header">
-            <span class="fb-title" style={{ "font-size": "var(--fs-base)" }}>{L("Исключить", "Exclude")}</span>
-            <button class="peq-add-btn" onClick={() => { const b = band(); if (b) addExclusionZone(b.id, { startHz: 100, endHz: 200 }); }} title={L("Добавить зону исключения", "Add exclusion zone")} aria-label={L("Добавить зону исключения", "Add exclusion zone")}>+</button>
+              onClick={addManualFilter}
+              title={L("Добавить PEQ-фильтр вручную", "Add a PEQ filter manually")}
+              aria-label={L("Добавить PEQ-фильтр вручную", "Add a PEQ filter manually")}
+            >{L("+ Фильтр", "+ Filter")}</button>
+            <button
+              type="button"
+              class="tb-btn tb-btn-sm"
+              onClick={addLinkwitz}
+              title={LT_TITLE()}
+              aria-label={L("Добавить трансформацию Линквица", "Add Linkwitz transform")}
+            >+ LT</button>
+            <button
+              type="button"
+              class="tb-btn tb-btn-sm"
+              disabled={peqBands().length === 0}
+              onClick={() => { setPendingPeqIdx(null); handleClearPeq(); }}
+              title={L("Удалить все фильтры PEQ этой полосы", "Clear all PEQ filters on this band")}
+            >{L("Очистить", "Clear")}</button>
           </div>
-          <Show when={(band()?.exclusionZones?.length ?? 0) > 0}>
-            <table class="peq-table peq-excl-table">
-              <thead><tr><th>{L("От, Гц", "From, Hz")}</th><th>{L("До, Гц", "To, Hz")}</th><th></th></tr></thead>
-              <tbody>
-                {(band()?.exclusionZones ?? []).map((z, i) => (
-                  <tr>
-                    <td><input class="peq-input" type="number" value={Math.round(z.startHz)} min={F_MIN_WORK} max={F_MAX_WORK} step={1}
-                      aria-label={L(`Зона ${i + 1}: от, Гц`, `Zone ${i + 1}: from, Hz`)} onChange={(e) => commitZone(e.currentTarget, i, "startHz")} /></td>
-                    <td><input class="peq-input" type="number" value={Math.round(z.endHz)} min={F_MIN_WORK} max={F_MAX_WORK} step={1}
-                      aria-label={L(`Зона ${i + 1}: до, Гц`, `Zone ${i + 1}: to, Hz`)} onChange={(e) => commitZone(e.currentTarget, i, "endHz")} /></td>
-                    <td><button class="peq-remove" onClick={() => { const b = band(); if (b) removeExclusionZone(b.id, i); }} aria-label={L("Удалить зону исключения", "Delete exclusion zone")} title={L("Удалить зону исключения", "Delete exclusion zone")}>×</button></td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </Show>
-        </div>
-      </Show>
-
-      {/* Manual PEQ — blue */}
-      <div class="peq-manual-section">
-        <div class="peq-sidebar-header">
-          <span class="fb-title" style={{ "font-size": "var(--fs-base)" }}>{L("Вручную", "Manual")}</span>
-          <button class="peq-add-btn" onClick={() => {
-            const b = band();
-            if (b) {
-              if (pendingPeqIdx() != null) commitPeqBand(b.id, pendingPeqIdx()!);
-              addPeqBand(b.id, { freq_hz: 1000, gain_db: 0, q: 2.0, enabled: true, filter_type: "Peaking" });
-              setPendingPeqIdx(0); setSelectedPeqIdx(0);
-            }
-          }} title={L("Добавить PEQ-фильтр вручную", "Add a PEQ filter manually")} aria-label={L("Добавить PEQ-фильтр вручную", "Add a PEQ filter manually")}>+</button>
-          <button class="peq-add-btn" onClick={addLinkwitz} title={LT_TITLE()} aria-label={L("Добавить трансформацию Линквица", "Add Linkwitz transform")}>LT</button>
-        </div>
-        <Show when={pendingPeqIdx() != null && peqBands().length > 0}>
-          {(() => {
-            const pi = pendingPeqIdx()!;
-            const pb = () => peqBands()[pi];
-            if (!pb()) return null;
-            // b141.105 (§5.9): same limits as the table (gain ±60 was accepted
-            // in Standard) and the same wheel.
-            return (
-              <table class="peq-table"><tbody>
-                <tr class="peq-row-pending peq-row-selected" onClick={() => setSelectedPeqIdx(pi)}>
-                  <td><input type="checkbox" class="peq-toggle" checked={pb()!.enabled} aria-label={L("Фильтр включён", "Filter enabled")} onChange={() => { const bd = band(); if (bd) updatePeqBand(bd.id, pi, { enabled: !pb()!.enabled }); }} /></td>
-                  <td><select class="peq-type-select" value={pb()!.filter_type} aria-label={L("Тип фильтра", "Filter type")} onChange={(e) => setPeqType(pi, e.currentTarget.value as PeqFilterType)}><option value="Peaking">PK</option><option value="LowShelf">LS</option><option value="HighShelf">HS</option><option value="LinkwitzTransform" title={LT_TITLE()}>LT</option></select></td>
-                  <td><input class="peq-input" type="number" value={fmtPeqFreq(pb()!.freq_hz)} min={20} max={F_MAX_WORK} step={1} ref={peqWheel(() => pi, "freq_hz")} aria-label={L("Частота, Гц", "Frequency, Hz")} onChange={(e) => commitPeqField(e.currentTarget, pi, "freq_hz")} /></td>
-                  <td><input class={`peq-input ${pb()!.gain_db > 0 ? "peq-boost" : "peq-cut"}`} type="number" value={pb()!.gain_db.toFixed(1)} min={peqGainLimits().lo} max={peqGainLimits().hi} step={0.1} ref={peqWheel(() => pi, "gain_db")} aria-label={L("Усиление, дБ", "Gain, dB")} onChange={(e) => commitPeqField(e.currentTarget, pi, "gain_db")} /></td>
-                  <td><input class="peq-input" type="number" value={pb()!.q.toFixed(2)} min={PEQ_Q_MIN} max={PEQ_Q_MAX} step={0.1} ref={peqWheel(() => pi, "q")} aria-label={L("Добротность Q", "Q factor")} onChange={(e) => commitPeqField(e.currentTarget, pi, "q")} /></td>
-                  <td><button class="peq-commit" aria-label={L("Добавить фильтр", "Add filter")} title={L("Добавить фильтр", "Add filter")} onClick={() => { const bd = band(); if (bd) { const ni = commitPeqBand(bd.id, pi); setPendingPeqIdx(null); setSelectedPeqIdx(ni); } }}>✓</button></td>
-                </tr>
-              </tbody></table>
-            );
-          })()}
         </Show>
       </div>
 
-      {/* Auto Optimizer — green */}
-      <Show when={band()?.measurement}>
-        <div class="peq-auto-section">
-          <div class="peq-sidebar-header">
-            <span class="fb-title" style={{ "font-size": "var(--fs-base)" }}>{L("Авто-оптимизатор", "Auto-optimizer")}</span>
+      <div class="rp-section-body peq-tab-content">
+        <Show when={isStale()}>
+          <div class="peq-stale-banner">
+            <span>{L("⚠ PEQ устарел: ", "⚠ PEQ stale: ")}{peqStaleReason(band()!) ?? L("цель изменена", "target changed")}{L(" после последней оптимизации", " since last optimization")}</span>
+            <span style={{ display: "flex", gap: "var(--space-xs)", "justify-content": "flex-end", "flex-wrap": "wrap" }}>
+              <button
+                class="tb-btn tb-btn-sm"
+                onClick={() => { setPendingPeqIdx(null); handleOptimizePeq(); }}
+                disabled={computing() || !band()?.measurement}
+              >{L("Переоптимизировать", "Re-optimize")}</button>
+              <button class="tb-btn tb-btn-sm" onClick={() => { setPendingPeqIdx(null); handleClearPeq(); }}>
+                {L("Очистить", "Clear")}
+              </button>
+            </span>
           </div>
-          <div class="peq-grid">
-            <div class="fb-row"><label class="fb-label">{L("Допуск", "Tolerance")}</label><NumberInput value={tolerance()} onChange={setTolerance} min={0.5} max={3.0} step={0.1} unit={L("дБ", "dB")} label={L("Допуск", "Tolerance")} /></div>
-            <div class="fb-row"><label class="fb-label">{L("Макс. фильтров", "Max filters")}</label><NumberInput value={maxBands()} onChange={(v: number) => setMaxBands(Math.round(v))} min={1} max={60} step={1} precision={0} label={L("Макс. фильтров", "Max filters")} /></div>
-            {/* b141.105 (§5.19): step 0.001 — a 0.0001 step moved nothing visible per click */}
-            <div class="fb-row"><label class="fb-label">{L("Регуляризация", "Regularization")}</label><NumberInput value={gainRegularization()} onChange={setGainRegularization} min={0} max={1} step={0.001} precision={4} label={L("Регуляризация", "Regularization")} /></div>
-            <div class="fb-row">
-              <label class="fb-label" for="cp-peq-range">{L("Диапазон", "Range")}</label>
-              <select id="cp-peq-range" class="peq-range-select" value={peqRangeMode()} onChange={(e) => setPeqRangeMode(e.currentTarget.value as "auto" | "direct")}><option value="auto">{L("Авто", "Auto")}</option><option value="direct">{L("Заданный", "Manual")}</option></select>
-            </div>
-            {/* b141.89: own row — beside the buttons it pushed them out of the 280 px panel */}
-            <div class="fb-row">
-              <label class="fb-label">{L("Замер", "Measurement")}</label>
-              <span class="fb-checkbox" title={L("Подгонять PEQ по сглаженному замеру (1/6 окт. ниже 100 Гц, 1/3 выше) — не гнаться за мелкими пульсациями от отражений", "Fit PEQ to the smoothed measurement (1/6 oct below 100 Hz, 1/3 above) — ignore small reflection ripple")}
-                role="checkbox" tabIndex={0} aria-checked={peqSmoothFit()}
-                onKeyDown={checkboxKeys(() => setPeqSmoothFit(!peqSmoothFit()))}
-                onClick={() => setPeqSmoothFit(!peqSmoothFit())}>
-                <span class={`fb-check-box ${peqSmoothFit() ? "checked" : ""}`} />
-                <span class="fb-check-label">{L("Без отражений", "No reflections")}</span>
-              </span>
-            </div>
-            <div class="fb-row"><label class="fb-label" title={L("Не ставить PEQ там, где цель на столько дБ ниже опорного уровня (в обоих режимах диапазона)", "No PEQ where the target is this many dB below the reference level (both range modes)")}>{L("Порог, дБ", "Floor, dB")}</label><NumberInput value={peqFloor()} onChange={setPeqFloor} min={0} max={120} step={1} precision={0} label={L("Порог, дБ", "Floor, dB")} /></div>
-            <div class="fb-row"><label class="fb-label" title={L("Подъём PEQ только там, где цель не ниже опорного уровня на столько дБ; глубже — только подавление (0 — без ограничения)", "PEQ boosts only where the target is within this many dB of the reference; deeper — cuts only (0 — no limit)")}>{L("Подъём до, дБ", "Boost within, dB")}</label><NumberInput value={peqBoostFloor()} onChange={setPeqBoostFloor} min={0} max={120} step={1} precision={0} label={L("Подъём до, дБ", "Boost within, dB")} /></div>
-            {/* b141.90: one Hz row — the auto range as text (it sat beside the
-                buttons), editable fields in «Заданный». */}
-            {peqRangeMode() === "direct" ? (
-              <div class="fb-row"><label class="fb-label">{L("Гц", "Hz")}</label><NumberInput value={peqDirectLow()} onChange={setPeqDirectLow} min={20} max={F_MAX_WORK} step={10} precision={0} label={L("Диапазон от, Гц", "Range from, Hz")} /><span class="range-dash">–</span><NumberInput value={peqDirectHigh()} onChange={setPeqDirectHigh} min={20} max={F_MAX_WORK} step={10} precision={0} label={L("Диапазон до, Гц", "Range to, Hz")} /></div>
-            ) : (
-              <div class="fb-row"><label class="fb-label">{L("Гц", "Hz")}</label><span class="align-range-info">{autoPeqRange() ? `${formatFreq(autoPeqRange()![0])}–${formatFreq(autoPeqRange()![1])}` : "—"}</span></div>
-            )}
-          </div>
-          <div class="peq-buttons-row">
-            {/* b141.105 (§5.19): both labels share one grid cell — the button
-                keeps its width and says what it does while computing (it
-                collapsed to «...»). */}
-            <button class="tb-btn primary" onClick={handleOptimizePeq} disabled={computing()} aria-busy={computing()}>
+        </Show>
+
+        {/* Optimizer controls (only when band has a measurement) */}
+        <Show when={band()?.measurement}>
+          <div class="peq-opt-bar">
+            <button
+              type="button"
+              class="tb-btn primary peq-opt-main-btn"
+              onClick={() => { setPendingPeqIdx(null); handleOptimizePeq(); }}
+              disabled={computing()}
+              aria-busy={computing()}
+            >
               <span class="btn-label-stack">
-                <span classList={{ "btn-label-off": computing() }}>{L("Оптимизировать", "Optimize")}</span>
+                <span classList={{ "btn-label-off": computing() }}>{L("Оптимизировать полосу", "Optimize band")}</span>
                 <span classList={{ "btn-label-off": !computing() }}>{L("Оптимизация…", "Optimizing…")}</span>
               </span>
             </button>
-            <Show when={peqBands().length > 0}><button class="tb-btn" onClick={handleClearPeq}>{L("Очистить", "Clear")}</button></Show>
+            <button
+              type="button"
+              class="tb-btn tb-btn-sm"
+              onClick={() => { const b = band(); if (b) addExclusionZone(b.id, { startHz: 100, endHz: 200 }); }}
+              title={L("Добавить частотную зону исключения из оптимизации", "Add frequency exclusion zone")}
+              aria-label={L("Добавить зону исключения", "Add exclusion zone")}
+            >{L("+ Искл.", "+ Excl.")}</button>
           </div>
-          <Show when={peqError()}><div class="align-error">{peqError()}</div></Show>
-          <Show when={peqBands().length > 0}>
-            <div class="align-status">
-              {peqBands().length} {plural(peqBands().length, ["фильтр", "фильтра", "фильтров"], ["filter", "filters"])}
-              {maxErr() != null ? L(` · макс. ошибка ${maxErr()!.toFixed(1)} дБ`, ` · max error ${maxErr()!.toFixed(1)} dB`) : ""}
-              {iters() != null ? ` · ${iters()} ${plural(iters()!, ["итерация", "итерации", "итераций"], ["iteration", "iterations"])}` : ""}
-            </div>
-          </Show>
-          <Show when={peqBands().length > 0}>
-            <div class="peq-sidebar-table-scroll">
-              <table class="peq-table">
-                <thead><tr><th></th><th>{L("Тип", "Type")}</th><th>{L("Гц", "Hz")}</th><th>{L("дБ", "dB")}</th><th>Q</th><th title={L("Время звона фильтра: за сколько мс его резонанс затухает до −60 дБ. Цвет — по итогу с замером: красная цифра — фильтр заметно удлиняет затухание на своей частоте (больше чем на четверть звона слуха), красная строка — больше чем на весь звон слуха.", "Filter ringing time: ms for its resonance to decay to −60 dB. Colour reflects the net result with the measurement: red number — the filter noticeably lengthens decay at its frequency (by over a quarter of the ear's ringing), red row — by more than the ear's whole ringing.")}>{L("мс", "ms")}</th><th></th><th></th></tr></thead>
+
+          {/* Collapsible fit parameters */}
+          <div class="peq-opt-card">
+            <button
+              type="button"
+              class="peq-opt-disclosure"
+              aria-expanded={optOpen()}
+              onClick={() => setOptOpen(!optOpen())}
+            >
+              <span class="peq-opt-disc-title">
+                <span class="peq-opt-chevron">{optOpen() ? "▾" : "▸"}</span>
+                {L("Параметры подгонки", "Fit parameters")}
+              </span>
+              <span class="peq-opt-disc-summary">{optSummary()}</span>
+            </button>
+
+            <Show when={optOpen()}>
+              <div class="peq-opt-body">
+                <div class="fb-row"><label class="fb-label fb-label-wide">{L("Допуск", "Tolerance")}</label><NumberInput value={tolerance()} onChange={setTolerance} min={0.5} max={3.0} step={0.1} unit={L("дБ", "dB")} label={L("Допуск", "Tolerance")} /></div>
+                <div class="fb-row"><label class="fb-label fb-label-wide">{L("Макс. фильтров", "Max filters")}</label><NumberInput value={maxBands()} onChange={(v: number) => setMaxBands(Math.round(v))} min={1} max={60} step={1} precision={0} label={L("Макс. фильтров", "Max filters")} /></div>
+                <div class="fb-row"><label class="fb-label fb-label-wide">{L("Регуляризация", "Regularization")}</label><NumberInput value={gainRegularization()} onChange={setGainRegularization} min={0} max={1} step={0.001} precision={4} label={L("Регуляризация", "Regularization")} /></div>
+                <div class="fb-row"><label class="fb-label fb-label-wide" title={L("Не ставить PEQ там, где цель на столько дБ ниже опорного уровня", "No PEQ where the target is this many dB below the reference level")}>{L("Порог, дБ", "Floor, dB")}</label><NumberInput value={peqFloor()} onChange={setPeqFloor} min={0} max={120} step={1} precision={0} label={L("Порог, дБ", "Floor, dB")} /></div>
+                <div class="fb-row"><label class="fb-label fb-label-wide" title={L("Подъём PEQ только там, где цель не ниже опорного уровня на столько дБ; глубже — только подавление (0 — без ограничения)", "PEQ boosts only where the target is within this many dB of the reference; deeper — cuts only (0 — no limit)")}>{L("Подъём до, дБ", "Boost within, dB")}</label><NumberInput value={peqBoostFloor()} onChange={setPeqBoostFloor} min={0} max={120} step={1} precision={0} label={L("Подъём до, дБ", "Boost within, dB")} /></div>
+                <div class="fb-row">
+                  <label class="fb-label fb-label-wide">{L("Замер", "Measurement")}</label>
+                  <span class="fb-checkbox" style={{ "margin-left": 0 }} title={L("Подгонять PEQ по сглаженному замеру (1/6 окт. ниже 100 Гц, 1/3 выше) — не гнаться за мелкими пульсациями от отражений", "Fit PEQ to the smoothed measurement (1/6 oct below 100 Hz, 1/3 above) — ignore small reflection ripple")}
+                    role="checkbox" tabIndex={0} aria-checked={peqSmoothFit()}
+                    onKeyDown={checkboxKeys(() => setPeqSmoothFit(!peqSmoothFit()))}
+                    onClick={() => setPeqSmoothFit(!peqSmoothFit())}>
+                    <span class={`fb-check-box ${peqSmoothFit() ? "checked" : ""}`} />
+                    <span class="fb-check-label">{L("Без отражений", "No reflections")}</span>
+                  </span>
+                </div>
+                <div class="fb-row">
+                  <label class="fb-label fb-label-wide" for="cp-peq-range">{L("Диапазон", "Range")}</label>
+                  <select id="cp-peq-range" class="fb-select" value={peqRangeMode()} onChange={(e) => setPeqRangeMode(e.currentTarget.value as "auto" | "direct")}><option value="auto">{L("Авто", "Auto")}</option><option value="direct">{L("Заданный", "Manual")}</option></select>
+                </div>
+                {peqRangeMode() === "direct" ? (
+                  <div class="fb-row"><label class="fb-label fb-label-wide">{L("Гц", "Hz")}</label><NumberInput value={peqDirectLow()} onChange={setPeqDirectLow} min={20} max={F_MAX_WORK} step={10} precision={0} label={L("Диапазон от, Гц", "Range from, Hz")} /><span class="range-dash">–</span><NumberInput value={peqDirectHigh()} onChange={setPeqDirectHigh} min={20} max={F_MAX_WORK} step={10} precision={0} label={L("Диапазон до, Гц", "Range to, Hz")} /></div>
+                ) : (
+                  <div class="fb-row"><label class="fb-label fb-label-wide">{L("Гц", "Hz")}</label><span class="align-range-info">{autoPeqRange() ? `${formatFreq(autoPeqRange()![0])}–${formatFreq(autoPeqRange()![1])}` : "—"}</span></div>
+                )}
+              </div>
+            </Show>
+          </div>
+
+          {/* Active exclusion zones — always visible when non-empty */}
+          <Show when={(band()?.exclusionZones?.length ?? 0) > 0}>
+            <div class="peq-excl-card">
+              <div class="peq-excl-header">
+                <span>{L("Зоны исключения", "Exclusion zones")}</span>
+              </div>
+              <table class="peq-table peq-excl-table">
+                <thead><tr><th>{L("От, Гц", "From, Hz")}</th><th>{L("До, Гц", "To, Hz")}</th><th></th></tr></thead>
                 <tbody>
-                  {peqBands().map((b, i) => {
-                    const isPending = pendingPeqIdx() === i;
-                    // b141.139: judged on measurement × PEQ with and without
-                    // the filter — a small lengthening reddens the number, one
-                    // the size of the ear's own decay (or a tail past half
-                    // the file) the whole row.
-                    const halfMs = () => exportTaps() / 2 / exportSampleRate() * 1000;
-                    const rv = () => peqNetVerdict(b, netOf(i), exportSampleRate(), halfMs());
-                    return (
-                      <tr class={`${selectedPeqIdx() === i ? "peq-row-selected" : ""} ${isPending ? "peq-row-pending" : ""} ${!b.enabled ? "peq-row-disabled" : ""} ${rv().level === "tolerant" ? "peq-row-ring" : ""}`}
-                        onClick={() => setSelectedPeqIdx(selectedPeqIdx() === i ? null : i)}>
-                        <td><input type="checkbox" class="peq-toggle" checked={b.enabled} aria-label={L(`Фильтр ${i + 1} включён`, `Filter ${i + 1} enabled`)} onChange={(e) => { e.stopPropagation(); const bd = band(); if (bd) updatePeqBand(bd.id, i, { enabled: !b.enabled }); }} onClick={(e) => e.stopPropagation()} /></td>
-                        <td><select class="peq-type-select" value={b.filter_type ?? "Peaking"} aria-label={L(`Фильтр ${i + 1}: тип`, `Filter ${i + 1}: type`)} onChange={(e) => { e.stopPropagation(); setPeqType(i, e.currentTarget.value as PeqFilterType); }} onClick={(e) => e.stopPropagation()}><option value="Peaking">PK</option><option value="LowShelf">LS</option><option value="HighShelf">HS</option><option value="LinkwitzTransform" title={LT_TITLE()}>LT</option></select></td>
-                        <td><input class="peq-input" type="number" value={fmtPeqFreq(b.freq_hz)} min={20} max={F_MAX_WORK} step={1} ref={peqWheel(() => i, "freq_hz")} aria-label={L(`Фильтр ${i + 1}: частота, Гц`, `Filter ${i + 1}: frequency, Hz`)} onChange={(e) => commitPeqField(e.currentTarget, i, "freq_hz")} /></td>
-                        <td><input class={`peq-input ${b.gain_db > 0 ? "peq-boost" : "peq-cut"}`} type="number" value={b.gain_db.toFixed(1)} min={peqGainLimits().lo} max={peqGainLimits().hi} step={0.1} ref={peqWheel(() => i, "gain_db")} aria-label={L(`Фильтр ${i + 1}: усиление, дБ`, `Filter ${i + 1}: gain, dB`)} onChange={(e) => commitPeqField(e.currentTarget, i, "gain_db")} /></td>
-                        <td><input class="peq-input" type="number" value={b.q.toFixed(2)} min={PEQ_Q_MIN} max={PEQ_Q_MAX} step={0.1} ref={peqWheel(() => i, "q")} aria-label={L(`Фильтр ${i + 1}: Q`, `Filter ${i + 1}: Q`)} onChange={(e) => commitPeqField(e.currentTarget, i, "q")} /></td>
-                        <td class={`peq-ring ${rv().level ? "peq-ring-bad" : ""}`}
-                          title={ringCellTitle(rv(), halfMs())}>
-                          {Math.abs(b.gain_db) < 0.05 ? "" : fmtRingMs(rv().ms60)}
-                        </td>
-                        <td>{isLinkwitz(b) ? (
-                          <span class="peq-theory" title={L(`Теоретическая правка: трансформация Линквица по предполагаемому спаду ЗЯ 12 дБ/окт (f0 ${b.freq_hz.toFixed(1)} Гц, Q0 ${b.q.toFixed(2)}) → ${linkwitzTargetHz(b).toFixed(1)} Гц, Q 0,71. Нижний край замера не учитывается.`,
-                            `Theoretical: Linkwitz transform for an assumed sealed-box 12 dB/oct roll-off (f0 ${b.freq_hz.toFixed(1)} Hz, Q0 ${b.q.toFixed(2)}) → ${linkwitzTargetHz(b).toFixed(1)} Hz, Q 0.71. The measured bottom edge is ignored.`)}
-                            aria-label={L("Теоретическая правка", "Theoretical correction")}>≈</span>
-                        ) : b.enabled && b.q > qWarnAt(b.freq_hz) ? (
-                          <button class="peq-warn-icon" title="" aria-label={L("Высокая добротность", "High Q")}
-                            onClick={(e) => { e.stopPropagation(); openHighQPopup(b, i); }}>⚠</button>
-                        ) : null}</td>
-                        <td>{isPending ? <button class="peq-commit" aria-label={L("Добавить фильтр", "Add filter")} title={L("Добавить фильтр", "Add filter")} onClick={(e) => { e.stopPropagation(); const bd = band(); if (bd) { const ni = commitPeqBand(bd.id, i); setPendingPeqIdx(null); setSelectedPeqIdx(ni); } }}>✓</button> : <button class="peq-remove" onClick={() => handleRemovePeq(i)} aria-label={L("Удалить фильтр", "Delete filter")} title={L("Удалить фильтр", "Delete filter")}>×</button>}</td>
-                      </tr>
-                    );
-                  })}
+                  {(band()?.exclusionZones ?? []).map((z, i) => (
+                    <tr>
+                      <td><input class="peq-input" type="number" value={Math.round(z.startHz)} min={F_MIN_WORK} max={F_MAX_WORK} step={1}
+                        aria-label={L(`Зона ${i + 1}: от, Гц`, `Zone ${i + 1}: from, Hz`)} onChange={(e) => commitZone(e.currentTarget, i, "startHz")} /></td>
+                      <td><input class="peq-input" type="number" value={Math.round(z.endHz)} min={F_MIN_WORK} max={F_MAX_WORK} step={1}
+                        aria-label={L(`Зона ${i + 1}: до, Гц`, `Zone ${i + 1}: to, Hz`)} onChange={(e) => commitZone(e.currentTarget, i, "endHz")} /></td>
+                      <td><button class="peq-remove" onClick={() => { const b = band(); if (b) removeExclusionZone(b.id, i); }} aria-label={L("Удалить зону исключения", "Delete exclusion zone")} title={L("Удалить зону исключения", "Delete exclusion zone")}>×</button></td>
+                    </tr>
+                  ))}
                 </tbody>
               </table>
             </div>
           </Show>
-        </div>
-      </Show>
+        </Show>
+
+        <Show when={peqError()}><div class="align-error">{peqError()}</div></Show>
+
+        <Show when={peqBands().length > 0}>
+          <div class="align-status">
+            {peqBands().length} {plural(peqBands().length, ["фильтр", "фильтра", "фильтров"], ["filter", "filters"])}
+            {maxErr() != null ? L(` · макс. ошибка ${maxErr()!.toFixed(1)} дБ`, ` · max error ${maxErr()!.toFixed(1)} dB`) : ""}
+            {iters() != null ? ` · ${iters()} ${plural(iters()!, ["итерация", "итерации", "итераций"], ["iteration", "iterations"])}` : ""}
+          </div>
+        </Show>
+
+        {/* Single unified PEQ table — works BOTH with and without a measurement */}
+        <Show when={peqBands().length > 0} fallback={
+          <div class="meas-empty-card">{L("Нет фильтров PEQ", "No PEQ filters")}</div>
+        }>
+          <div class="peq-sidebar-table-scroll">
+            <table class="peq-table">
+              <thead>
+                <tr>
+                  <th></th>
+                  <th>{L("Тип", "Type")}</th>
+                  <th>{L("Гц", "Hz")}</th>
+                  <th>{L("дБ", "dB")}</th>
+                  <th>Q</th>
+                  <th title={L("Время звона фильтра: за сколько мс его резонанс затухает до −60 дБ. Цвет — по итогу с замером: красная цифра — фильтр заметно удлиняет затухание на своей частоте (больше чем на четверть звона слуха), красная строка — больше чем на весь звон слуха.", "Filter ringing time: ms for its resonance to decay to −60 dB. Colour reflects the net result with the measurement: red number — the filter noticeably lengthens decay at its frequency (by over a quarter of the ear's ringing), red row — by more than the ear's whole ringing.")}>{L("мс", "ms")}</th>
+                  <th></th>
+                  <th></th>
+                </tr>
+              </thead>
+              <tbody>
+                {peqBands().map((b, i) => {
+                  const isPending = () => pendingPeqIdx() === i;
+                  const halfMs = () => exportTaps() / 2 / exportSampleRate() * 1000;
+                  const rv = () => peqNetVerdict(b, netOf(i), exportSampleRate(), halfMs());
+                  return (
+                    <tr
+                      class={`${selectedPeqIdx() === i ? "peq-row-selected" : ""} ${isPending() ? "peq-row-pending" : ""} ${!b.enabled ? "peq-row-disabled" : ""} ${rv().level === "tolerant" ? "peq-row-ring" : ""}`}
+                      onClick={() => setSelectedPeqIdx(selectedPeqIdx() === i ? null : i)}
+                    >
+                      <td><input type="checkbox" class="peq-toggle" checked={b.enabled} aria-label={L(`Фильтр ${i + 1} включён`, `Filter ${i + 1} enabled`)} onChange={(e) => { e.stopPropagation(); const bd = band(); if (bd) updatePeqBand(bd.id, i, { enabled: !b.enabled }); }} onClick={(e) => e.stopPropagation()} /></td>
+                      <td><select class="peq-type-select" value={b.filter_type ?? "Peaking"} aria-label={L(`Фильтр ${i + 1}: тип`, `Filter ${i + 1}: type`)} onChange={(e) => { e.stopPropagation(); setPeqType(i, e.currentTarget.value as PeqFilterType); }} onClick={(e) => e.stopPropagation()}><option value="Peaking">PK</option><option value="LowShelf">LS</option><option value="HighShelf">HS</option><option value="LinkwitzTransform" title={LT_TITLE()}>LT</option></select></td>
+                      <td><input class="peq-input" type="number" value={fmtPeqFreq(b.freq_hz)} min={20} max={F_MAX_WORK} step={1} ref={peqWheel(() => i, "freq_hz")} aria-label={L(`Фильтр ${i + 1}: частота, Гц`, `Filter ${i + 1}: frequency, Hz`)} onChange={(e) => commitPeqField(e.currentTarget, i, "freq_hz")} /></td>
+                      <td><input class={`peq-input ${b.gain_db > 0 ? "peq-boost" : "peq-cut"}`} type="number" value={b.gain_db.toFixed(1)} min={peqGainLimits().lo} max={peqGainLimits().hi} step={0.1} ref={peqWheel(() => i, "gain_db")} aria-label={L(`Фильтр ${i + 1}: усиление, дБ`, `Filter ${i + 1}: gain, dB`)} onChange={(e) => commitPeqField(e.currentTarget, i, "gain_db")} /></td>
+                      <td><input class="peq-input" type="number" value={b.q.toFixed(2)} min={PEQ_Q_MIN} max={PEQ_Q_MAX} step={0.1} ref={peqWheel(() => i, "q")} aria-label={L(`Фильтр ${i + 1}: Q`, `Filter ${i + 1}: Q`)} onChange={(e) => commitPeqField(e.currentTarget, i, "q")} /></td>
+                      <td class={`peq-ring ${rv().level ? "peq-ring-bad" : ""}`} title={ringCellTitle(rv(), halfMs())}>
+                        {Math.abs(b.gain_db) < 0.05 ? "" : fmtRingMs(rv().ms60)}
+                      </td>
+                      <td>{isLinkwitz(b) ? (
+                        <span class="peq-theory" title={L(`Теоретическая правка: трансформация Линквица по предполагаемому спаду ЗЯ 12 дБ/окт (f0 ${b.freq_hz.toFixed(1)} Гц, Q0 ${b.q.toFixed(2)}) → ${linkwitzTargetHz(b).toFixed(1)} Гц, Q 0,71. Нижний край замера не учитывается.`,
+                          `Theoretical: Linkwitz transform for an assumed sealed-box 12 dB/oct roll-off (f0 ${b.freq_hz.toFixed(1)} Hz, Q0 ${b.q.toFixed(2)}) → ${linkwitzTargetHz(b).toFixed(1)} Hz, Q 0.71. The measured bottom edge is ignored.`)}
+                          aria-label={L("Теоретическая правка", "Theoretical correction")}>≈</span>
+                      ) : b.enabled && b.q > qWarnAt(b.freq_hz) ? (
+                        <button class="peq-warn-icon" title="" aria-label={L("Высокая добротность", "High Q")}
+                          onClick={(e) => { e.stopPropagation(); openHighQPopup(b, i); }}>⚠</button>
+                      ) : null}</td>
+                      <td>
+                        {isPending() ? (
+                          <button
+                            class="peq-commit"
+                            aria-label={L("Добавить фильтр", "Add filter")}
+                            title={L("Отсортировать и зафиксировать фильтр", "Sort and confirm filter")}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              const bd = band();
+                              if (bd) {
+                                const ni = commitPeqBand(bd.id, i);
+                                setPendingPeqIdx(null);
+                                setSelectedPeqIdx(ni);
+                              }
+                            }}
+                          >✓</button>
+                        ) : (
+                          <button
+                            class="peq-remove"
+                            onClick={(e) => { e.stopPropagation(); handleRemovePeq(i); }}
+                            aria-label={L("Удалить фильтр", "Delete filter")}
+                            title={L("Удалить фильтр", "Delete filter")}
+                          >×</button>
+                        )}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        </Show>
+      </div>
     </div>
   );
 }

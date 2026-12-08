@@ -207,32 +207,67 @@ const MAX_VERSION: u32 = 2;
 /// code-execution write primitives a compromised webview would aim for:
 /// path traversal, null bytes, hidden files/dirs (~/.zshrc, ~/.ssh, ...)
 /// and macOS launch-persistence directories.
-pub(crate) fn validate_write_target(path: &str) -> Result<(), String> {
-    if path.contains('\0') {
-        return Err("invalid path: contains null bytes".into());
-    }
-    let p = std::path::Path::new(path);
+fn check_write_components(p: &std::path::Path) -> Result<(), String> {
+    const BLOCKED_DIRS: &[&str] = &[
+        "launchagents", "launchdaemons", "startupitems", "startup",
+        "system32", "syswow64", "windows", "cron", "crontab",
+        "systemd", "autostart", "application scripts",
+    ];
     for component in p.components() {
         match component {
             std::path::Component::ParentDir => {
                 return Err("path traversal detected: '..' not allowed".into());
             }
+            std::path::Component::Prefix(pref) => {
+                if matches!(pref.kind(), std::path::Prefix::UNC(..) | std::path::Prefix::VerbatimUNC(..) | std::path::Prefix::DeviceNS(..)) {
+                    return Err("invalid path: network/device prefixes are not allowed".into());
+                }
+            }
             std::path::Component::Normal(name) => {
-                if name.to_string_lossy().starts_with('.') {
+                let s = name.to_string_lossy();
+                if s.starts_with('.') {
                     return Err(format!(
-                        "invalid path: writing into hidden files/directories is not allowed ({})",
-                        name.to_string_lossy()
+                        "invalid path: writing into hidden files/directories is not allowed ({s})"
                     ));
+                }
+                if s.contains(':') {
+                    return Err("invalid path: ':' is not allowed in path components".into());
+                }
+                let lower = s.to_lowercase();
+                if BLOCKED_DIRS.contains(&lower.as_str()) {
+                    return Err(format!("invalid path: writing into {lower} is not allowed"));
                 }
             }
             _ => {}
         }
     }
-    let lower = path.to_lowercase();
-    for blocked in ["launchagents", "launchdaemons", "startupitems"] {
-        if lower.contains(blocked) {
-            return Err(format!("invalid path: writing into {blocked} is not allowed"));
+    Ok(())
+}
+
+pub(crate) fn validate_write_target(path: &str) -> Result<(), String> {
+    if path.is_empty() || path.contains('\0') {
+        return Err("invalid path: empty or contains null bytes".into());
+    }
+    if path.starts_with("\\\\") {
+        return Err("invalid path: UNC paths are not allowed".into());
+    }
+    let p = std::path::Path::new(path);
+    check_write_components(p)?;
+    if std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err("invalid path: target is a symlink".into());
+    }
+    let mut anc = p.parent();
+    while let Some(a) = anc {
+        if a.as_os_str().is_empty() {
+            break;
         }
+        if std::fs::symlink_metadata(a).is_ok() {
+            let canon = std::fs::canonicalize(a)
+                .map_err(|e| format!("invalid path: cannot resolve ancestor {}: {e}", a.display()))?;
+            check_write_components(&canon)?;
+            break;
+        }
+        anc = a.parent();
     }
     Ok(())
 }
@@ -292,7 +327,37 @@ pub(crate) fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Res
 /// (hand-edited or foreign `.pfproj`): FFT sizes must be powers of two,
 /// measurement arrays must be equal-length and finite. Called by
 /// `load_project` and `load_snapshot` (2026-09-05 audit).
+fn validate_filter_config(band_name: &str, f: &crate::target::FilterConfig) -> Result<(), String> {
+    let ordered = !matches!(f.filter_type, crate::target::FilterType::Gaussian);
+    if ordered && !(1..=8).contains(&f.order) {
+        return Err(format!("band '{band_name}': filter order {} is out of range (1..8)", f.order));
+    }
+    if !(f.freq_hz.is_finite() && (1.0..=200_000.0).contains(&f.freq_hz)) {
+        return Err(format!("band '{band_name}': crossover freq {} Hz is out of range (1..200000)", f.freq_hz));
+    }
+    if let Some(q) = f.q {
+        if !(q.is_finite() && (0.01..=100.0).contains(&q)) {
+            return Err(format!("band '{band_name}': filter Q {q} is out of range (0.01..100)"));
+        }
+    }
+    if let Some(m) = f.shape {
+        if !(m.is_finite() && (0.05..=100.0).contains(&m)) {
+            return Err(format!("band '{band_name}': Gaussian shape {m} is out of range (0.05..100)"));
+        }
+    }
+    for n in &f.nested {
+        validate_filter_config(band_name, n)?;
+    }
+    Ok(())
+}
+
 pub(crate) fn validate_project(project: &ProjectFile) -> Result<(), String> {
+    if project.version > MAX_VERSION {
+        return Err(format!(
+            "Project version {} is newer than supported (max {}). Update PhaseForge.",
+            project.version, MAX_VERSION
+        ));
+    }
     let taps = project.export_taps;
     if !crate::fir::taps_valid(taps as usize) {
         return Err(format!(
@@ -337,9 +402,32 @@ pub(crate) fn validate_project(project: &ProjectFile) -> Result<(), String> {
         // b141.46 (audit 2026-10-01 L2): order 0 silently fell through to
         // Bessel-8 (and to "no filter" for the others). The UI offers 1..=8.
         for f in [&band.target.high_pass, &band.target.low_pass].into_iter().flatten() {
-            let ordered = !matches!(f.filter_type, crate::target::FilterType::Gaussian);
-            if ordered && !(1..=8).contains(&f.order) {
-                return Err(format!("band '{}': filter order {} is out of range (1..8)", band.name, f.order));
+            validate_filter_config(&band.name, f)?;
+        }
+        if let Some(d) = band.alignment_delay {
+            if !(d.is_finite() && d.abs() <= 10.0) {
+                return Err(format!("band '{}': alignment_delay {} s is out of range (-10..10)", band.name, d));
+            }
+        }
+        if !(band.target.reference_level_db.is_finite()
+            && band.target.tilt_db_per_octave.is_finite()
+            && band.target.tilt_ref_freq.is_finite()
+            && band.target.tilt_ref_freq > 0.0)
+        {
+            return Err(format!("band '{}': target level/tilt contains invalid numbers", band.name));
+        }
+        for (kind, shelf) in [("low_shelf", &band.target.low_shelf), ("high_shelf", &band.target.high_shelf)] {
+            if let Some(s) = shelf {
+                let ok = s.freq_hz.is_finite() && s.gain_db.is_finite() && s.q.is_finite()
+                    && (1.0..=200_000.0).contains(&s.freq_hz)
+                    && s.gain_db.abs() <= 100.0
+                    && (0.01..=100.0).contains(&s.q);
+                if !ok {
+                    return Err(format!(
+                        "band '{}': {} is out of range (freq {} Hz, gain {} dB, Q {})",
+                        band.name, kind, s.freq_hz, s.gain_db, s.q
+                    ));
+                }
             }
         }
         if let Some(m) = &band.measurement {
@@ -382,12 +470,6 @@ pub async fn load_project(path: String) -> Result<ProjectFile, String> {
         .map_err(|e| format!("Read error: {e}"))?;
     let project: ProjectFile = serde_json::from_str(&json)
         .map_err(|e| format!("Parse error: {e}"))?;
-    if project.version > MAX_VERSION {
-        return Err(format!(
-            "Project version {} is newer than supported (max {}). Update PhaseForge.",
-            project.version, MAX_VERSION
-        ));
-    }
     validate_project(&project)?;
     info!("load_project: {} bands loaded", project.bands.len());
     Ok(project)
@@ -400,17 +482,18 @@ pub async fn load_project(path: String) -> Result<ProjectFile, String> {
 /// Create a project folder: `parent_dir/project_name/`
 #[tauri::command]
 pub async fn create_project_folder(parent_dir: String, project_name: String) -> Result<String, String> {
-    // Sanitize project_name: extract only the filename, reject path traversal attempts
-    let safe_name = std::path::Path::new(&project_name)
-        .file_name()
-        .ok_or("invalid project name: cannot be empty or contain '..'")?
-        .to_string_lossy()
-        .to_string();
-
-    // Additional check: ensure no ".." in the sanitized name
-    if safe_name.contains("..") {
-        return Err("invalid project name: contains '..'".into());
+    let trimmed = project_name.trim();
+    if trimmed.is_empty() || trimmed.contains(['/', '\\', ':', '\0']) || trimmed.contains("..") || trimmed.starts_with('.') {
+        return Err("invalid project name: cannot be empty or contain path separators, '..', or leading '.'".into());
     }
+    let mut comps = std::path::Path::new(trimmed).components();
+    let Some(std::path::Component::Normal(only)) = comps.next() else {
+        return Err("invalid project name".into());
+    };
+    if comps.next().is_some() || only.to_string_lossy() != trimmed {
+        return Err("invalid project name".into());
+    }
+    let safe_name = trimmed.to_string();
 
     let folder = std::path::PathBuf::from(&parent_dir).join(&safe_name);
     validate_write_target(&folder.to_string_lossy())?;
@@ -458,16 +541,27 @@ fn paths_resolve_to_same_file(source: &std::path::Path, dest: &std::path::Path) 
 /// again yields the same file). Returns the file name chosen.
 #[tauri::command]
 pub async fn copy_into_project_unique(source_path: String, dest_dir: String) -> Result<String, String> {
+    if source_path.starts_with("\\\\") || source_path.contains('\0') {
+        return Err("invalid source path".into());
+    }
     let source = std::path::Path::new(&source_path);
+    let src_meta = std::fs::symlink_metadata(source)
+        .map_err(|e| format!("invalid source file {source_path}: {e}"))?;
+    if src_meta.file_type().is_symlink() || !src_meta.is_file() {
+        return Err(format!("invalid source file (must be a regular file): {source_path}"));
+    }
     let base = source
         .file_name()
         .and_then(|n| n.to_str())
-        .filter(|n| !n.is_empty() && *n != "..")
+        .filter(|n| !n.is_empty() && *n != ".." && !n.starts_with('.'))
         .ok_or_else(|| format!("invalid source file name: {source_path}"))?;
     let (stem, ext) = match base.rfind('.') {
         Some(i) if i > 0 => (&base[..i], &base[i..]),
         _ => (base, ""),
     };
+    if !matches!(ext.to_ascii_lowercase().as_str(), ".txt" | ".frd" | ".csv") {
+        return Err(format!("unsupported measurement file extension '{ext}' in {base}"));
+    }
     let dir = std::path::Path::new(&dest_dir);
     for k in 1..=9999u32 {
         let name = if k == 1 { base.to_string() } else { format!("{stem}_{k}{ext}") };
@@ -756,6 +850,14 @@ mod tests {
         let extra = r#", "fir_max_boost_db": 6.0, "fir_noise_floor_db": 10.0"#;
         let p: ProjectFile = serde_json::from_str(&proj(band(ok), extra)).unwrap();
         assert!(validate_project(&p).unwrap_err().contains("fir_noise_floor_db"));
+
+        // Target shelves are validated against garbage too (b142 audit).
+        let bad_shelf = proj(band(ok), "").replace(
+            "\"low_shelf\":null",
+            r#"\"low_shelf\":{\"freq_hz\":0.0,\"gain_db\":3.0,\"q\":0.71}"#.replace("\\\"", "\"").as_str(),
+        );
+        let p: ProjectFile = serde_json::from_str(&bad_shelf).unwrap();
+        assert!(validate_project(&p).unwrap_err().contains("low_shelf"));
     }
 
     #[test]

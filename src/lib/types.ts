@@ -109,15 +109,26 @@ export function cloneFilterConfig(f: FilterConfig | null | undefined): FilterCon
  *  the filter on the other side — but not the HP-only `subsonic_protect`,
  *  which stays the target's own. One helper for the three link sites in
  *  stores/bands.ts (each had its own field-by-field copy). */
-export function withCrossoverOf(base: FilterConfig, src: FilterConfig): FilterConfig {
+export function withCrossoverOf(
+  base: FilterConfig,
+  src: FilterConfig,
+  opts?: { targetIsHp?: boolean },
+): FilterConfig {
+  const cloned = cloneFilterConfig(base);
+  const subsonic_protect = opts?.targetIsHp
+    ? (src.filter_type !== "Gaussian"
+        ? null
+        : (base.filter_type !== "Gaussian" && cloned.subsonic_protect == null ? true : cloned.subsonic_protect))
+    : cloned.subsonic_protect;
   return {
-    ...cloneFilterConfig(base),
+    ...cloned,
     freq_hz: src.freq_hz,
     filter_type: src.filter_type,
     order: src.order,
     shape: src.shape,
     linear_phase: src.linear_phase,
     q: src.q,
+    subsonic_protect,
     // b141.109/110: one side of a link subtracts, never both (2 − HP − LP),
     // and only while the other side is a linear «Произвольный Q» it can be
     // 1 − of — otherwise the «1 − H» side falls back to the plain mirror.

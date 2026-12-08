@@ -12,6 +12,7 @@
 
 import { createSignal } from "solid-js";
 import type { PeqBand, TargetCurve, ExclusionZone, PeqOptimizedTarget } from "../lib/types";
+import { L } from "../lib/i18n";
 
 export interface LightBand {
   id: string;
@@ -177,4 +178,44 @@ export function lastUndoLabel(): string | null {
 export function lastRedoLabel(): string | null {
   void version();
   return redoStack.length > 0 ? redoStack[redoStack.length - 1].label : null;
+}
+
+const HISTORY_RU: Record<string, string> = {
+  "Add band": "добавление полосы",
+  "Remove band": "удаление полосы",
+  "Rename band": "переименование полосы",
+  "Reorder bands": "порядок полос",
+  "Import measurement": "импорт замера",
+  "Clear measurement": "удаление замера",
+  "Remove delay": "компенсация задержки",
+  "Restore delay": "возврат задержки",
+  "Smoothing": "сглаживание",
+  "Floor bounce": "отражение от пола",
+  "Toggle target": "вкл/выкл цели",
+  "Toggle polarity": "полярность полосы",
+  "Toggle link": "связь разделов",
+  "Apply preset": "пресет цели",
+  "Reference level": "уровень полосы",
+  "Target tilt": "наклон цели",
+  "Target low shelf": "НЧ-полка цели",
+  "Target high shelf": "ВЧ-полка цели",
+  "Edit crossover": "правка раздела",
+  "Crossover drag": "перетаскивание раздела",
+  "Optimize PEQ": "оптимизация PEQ",
+  "Optimize all PEQ": "оптимизация всех PEQ",
+  "Clear PEQ": "очистка PEQ",
+  "Add PEQ": "добавление PEQ",
+  "Edit PEQ": "правка PEQ",
+  "PEQ drag": "перетаскивание PEQ",
+  "PEQ wheel": "добротность PEQ",
+  "Delete PEQ": "удаление PEQ",
+  "Add exclusion zone": "добавление зоны исключения",
+  "Edit exclusion zone": "правка зоны исключения",
+  "Remove exclusion zone": "удаление зоны исключения",
+  "Alignment delay": "задержка полосы",
+  "Auto-align": "автовыравнивание",
+};
+
+export function localizeHistoryLabel(label: string): string {
+  return L(HISTORY_RU[label] ?? label, label);
 }

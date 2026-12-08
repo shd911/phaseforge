@@ -47,14 +47,18 @@ const MIN_EDGE_DISTANCE: f64 = 0.001; // 1 mm minimum
 fn validate_config(config: &BaffleConfig) -> Result<(), AppError> {
     if config.baffle_width_m <= 0.0 || config.baffle_height_m <= 0.0 {
         return Err(AppError::Config {
-            message: "Baffle dimensions must be positive".into(),
+            message: crate::i18n::l(
+                "Размеры передней панели должны быть положительными",
+                "Baffle dimensions must be positive",
+            ).into(),
         });
     }
     if config.driver_offset_x_m < MIN_EDGE_DISTANCE
         || config.driver_offset_x_m > config.baffle_width_m - MIN_EDGE_DISTANCE
     {
         return Err(AppError::Config {
-            message: format!(
+            message: crate::tr!(
+                "Смещение динамика по X должно быть от {:.3} до {:.3} м",
                 "Driver X offset must be between {:.3} and {:.3} m",
                 MIN_EDGE_DISTANCE,
                 config.baffle_width_m - MIN_EDGE_DISTANCE
@@ -65,7 +69,8 @@ fn validate_config(config: &BaffleConfig) -> Result<(), AppError> {
         || config.driver_offset_y_m > config.baffle_height_m - MIN_EDGE_DISTANCE
     {
         return Err(AppError::Config {
-            message: format!(
+            message: crate::tr!(
+                "Смещение динамика по Y должно быть от {:.3} до {:.3} м",
                 "Driver Y offset must be between {:.3} and {:.3} m",
                 MIN_EDGE_DISTANCE,
                 config.baffle_height_m - MIN_EDGE_DISTANCE

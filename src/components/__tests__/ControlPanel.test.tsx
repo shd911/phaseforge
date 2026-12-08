@@ -9,9 +9,10 @@ vi.mock("@tauri-apps/plugin-dialog", () => ({ ask: vi.fn(async () => true), open
 import ControlPanel from "../ControlPanel";
 import { invoke } from "@tauri-apps/api/core";
 import {
-  appState, addBand, setActiveBand, setBandTilt, setBandMeasurement, addExclusionZone,
+  appState, addBand, setActiveBand, setBandTilt, setBandPreset, setBandMeasurement, addExclusionZone,
   selectedPeqIdx, setSelectedPeqIdx, setExportHybridPhase, setBandHighPass, setBandLowPass,
-  toggleBandLinked, setNestedCrossovers, setBandPeqBands, setExportSampleRate, setExportTaps,
+  toggleBandLinked, toggleBandInverted, setNestedCrossovers, setBandPeqBands, setExportSampleRate, setExportTaps,
+  setBandAnalysis,
 } from "../../stores/bands";
 
 let dispose: (() => void) | undefined;
@@ -69,13 +70,18 @@ describe("ControlPanel", () => {
     expect(from().value).toBe("20");
   });
 
-  it("«Вручную» row clamps gain to the Standard limits", () => {
+  it("manual PEQ row clamps gain to the Standard limits and stays visible without a measurement", () => {
+    setBandPeqBands(a, []);
     setExportHybridPhase(false);
     (document.querySelector('button[aria-label="Добавить PEQ-фильтр вручную"]') as HTMLButtonElement).click();
-    const gain = document.querySelector(".peq-manual-section input[aria-label=\"Усиление, дБ\"]") as HTMLInputElement;
+    const gain = document.querySelector('.peq-table:not(.peq-excl-table) .peq-row-pending input[aria-label="Фильтр 1: усиление, дБ"]') as HTMLInputElement;
     commitInput(gain, "30");
     expect(appState.bands[0].peqBands[0].gain_db).toBe(6);
     expect(gain.value).toBe("6.0");
+    // Committing without a measurement keeps the row in the unified PEQ table (audit a2 fix).
+    (document.querySelector(".peq-row-pending .peq-commit") as HTMLButtonElement).click();
+    const rows = document.querySelectorAll(".peq-table:not(.peq-excl-table) tbody tr");
+    expect(rows.length).toBe(1);
   });
 
   it("ring: longer than the ear reddens the number, twice as long the row (b141.138)", () => {
@@ -130,8 +136,8 @@ describe("ControlPanel", () => {
       const pk = (freq_hz: number) => ({ freq_hz, gain_db: -2, q: 1, filter_type: "Peaking" as const, enabled: true });
       setBandMeasurement(a, meas());
       setBandPeqBands(a, [pk(500), pk(3000)]);
-      (document.querySelector(".peq-manual-section .peq-add-btn") as HTMLButtonElement).click();
-      const pending = () => document.querySelectorAll(".peq-manual-section .peq-row-pending");
+      (document.querySelector('button[aria-label="Добавить PEQ-фильтр вручную"]') as HTMLButtonElement).click();
+      const pending = () => document.querySelectorAll(".peq-table:not(.peq-excl-table) .peq-row-pending");
       const [f, g] = pending()[0].querySelectorAll("input.peq-input") as NodeListOf<HTMLInputElement>;
       commitInput(f, "2000");
       commitInput(g, "-3");
@@ -183,5 +189,108 @@ describe("ControlPanel", () => {
 
     setNestedCrossovers(false);
     expect(warning()).toBe(false);
+  });
+
+  it("target low and high shelves toggle on/off, remember values, and move preset to Свой (a2)", () => {
+    setBandPreset(a, "flat");
+    const sel = () => document.getElementById("cp-preset") as HTMLSelectElement;
+    expect(sel().value).toBe("flat");
+
+    const lsBtn = () => document.querySelector('button[aria-label="НЧ-полка цели"]') as HTMLButtonElement;
+    const hsBtn = () => document.querySelector('button[aria-label="ВЧ-полка цели"]') as HTMLButtonElement;
+    lsBtn().click();
+    expect(appState.bands[0].target.low_shelf).toEqual({ freq_hz: 100, gain_db: 3, q: 0.71 });
+    expect(sel().value).toBe("custom");
+
+    // Toggle off and back on restores the shelf
+    lsBtn().click();
+    expect(appState.bands[0].target.low_shelf).toBeNull();
+    expect(sel().value).toBe("flat");
+    lsBtn().click();
+    expect(appState.bands[0].target.low_shelf).toEqual({ freq_hz: 100, gain_db: 3, q: 0.71 });
+
+    hsBtn().click();
+    expect(appState.bands[0].target.high_shelf).toEqual({ freq_hz: 4000, gain_db: -2, q: 0.71 });
+
+    // Flat preset clears both shelves
+    setBandPreset(a, "flat");
+    expect(appState.bands[0].target.low_shelf).toBeNull();
+    expect(appState.bands[0].target.high_shelf).toBeNull();
+  });
+
+  it("measurement card shows file name, warning badge on Analysis button, and clears measurement (a2)", () => {
+    setBandMeasurement(a, { ...meas(), name: "PTT8X_merged" });
+    setBandAnalysis(a, {
+      timestamp: "2026-12-07T00:00:00Z",
+      app_version: "a2",
+      findings: [
+        { id: "f1", severity: "Warning", title: "Noise", description: "d", freq_range: [20, 40], recommendations: [] },
+        { id: "f2", severity: "Info", title: "Note", description: "d", freq_range: null, recommendations: [] },
+      ],
+    });
+    expect(document.querySelector(".meas-file-name")?.textContent).toBe("PTT8X_merged");
+    const analysisBtn = document.querySelector(".meas-analysis-btn") as HTMLButtonElement;
+    expect(analysisBtn.textContent).toContain("Анализ (1 ⚠)");
+
+    const disc = document.querySelector(".peq-opt-disclosure") as HTMLButtonElement;
+    expect(disc.getAttribute("aria-expanded")).toBe("false");
+    disc.click();
+    expect(disc.getAttribute("aria-expanded")).toBe("true");
+
+    (document.querySelector(".meas-clear-btn") as HTMLButtonElement).click();
+    expect(appState.bands[0].measurement).toBeNull();
+  });
+
+  it("caches compute_section_ring across band switches and unrelated toggles with stable 2-line ring slot (a9)", async () => {
+    setBandHighPass(a, null); setBandLowPass(a, null);
+    setBandHighPass(b, null); setBandLowPass(b, null);
+    setExportSampleRate(48000);
+    let ringCalls = 0;
+    vi.mocked(invoke).mockImplementation(async (cmd: string) => {
+      if (cmd === "compute_section_ring") {
+        ringCalls++;
+        return {
+          post60Ms: 12.4, post100Ms: 24.8,
+          pre60Ms: 12.4, pre100Ms: 24.8,
+          lowerBound: false,
+          preLobeDb: -22.0,
+          audibility: { relDb: [-120, -135, -150], channelHz: 400, edgeMs: 3.2 },
+        };
+      }
+      throw new Error("no backend");
+    });
+    try {
+      setBandHighPass(a, {
+        filter_type: "Gaussian", order: 2, freq_hz: 95, shape: 1.5,
+        linear_phase: true, q: null, subsonic_protect: true,
+      });
+      await new Promise((r) => setTimeout(r, 0));
+      expect(ringCalls).toBe(1);
+
+      const ringSlot = () => document.querySelector(".fb-ring.fb-ring-stable")!;
+      expect(ringSlot().querySelectorAll(".fb-ring-line").length).toBe(1);
+      expect(ringSlot().querySelectorAll(".fb-prering").length).toBe(1);
+      const firstPreText = ringSlot().querySelector(".fb-prering")!.textContent!;
+      expect(firstPreText.length).toBeGreaterThan(5);
+
+      // Toggling unrelated band state or switching bands and back triggers 0 IPC calls
+      // and renders cached pre-ring synchronously (no async pop-in).
+      toggleBandInverted(a);
+      setBandTilt(a, -0.3);
+      setActiveBand(b);
+      setActiveBand(a);
+      expect(ringCalls).toBe(1);
+      expect(document.querySelector(".fb-ring.fb-ring-stable .fb-prering")!.textContent).toBe(firstPreText);
+
+      // Switching linear_phase off keeps the 2nd line mounted with min-phase note (fixed height)
+      setBandHighPass(a, {
+        filter_type: "Gaussian", order: 2, freq_hz: 95, shape: 1.5,
+        linear_phase: false, q: null, subsonic_protect: true,
+      });
+      await new Promise((r) => setTimeout(r, 0));
+      expect(document.querySelector(".fb-ring.fb-ring-stable .fb-prering")!.textContent).toBe("Мин. фаза — без предзвона");
+    } finally {
+      vi.mocked(invoke).mockImplementation(async () => { throw new Error("no backend"); });
+    }
   });
 });

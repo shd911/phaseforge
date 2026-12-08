@@ -204,6 +204,9 @@ pub fn target_hilbert_phase(
     tilt: Option<(f64, f64)>,
     sample_rate: f64,
 ) -> Result<Vec<f64>, String> {
+    if !(sample_rate.is_finite() && (8_000.0..=768_000.0).contains(&sample_rate)) {
+        return Err(format!("target_hilbert_phase: sample_rate {sample_rate} out of range (8000..=768000)"));
+    }
     let mut terms: Vec<Vec<f64>> = Vec::new();
     let mut analytic: Option<Vec<f64>> = None;
     let g = || generate_log_freq_grid(HILBERT_GRID_POINTS, FIR_GRID_F_MIN, sample_rate / 2.0 * 0.95);
@@ -310,6 +313,11 @@ pub(crate) fn generate_band_fir_routed(
     let hp = target_curve.high_pass.as_ref();
     let lp = target_curve.low_pass.as_ref();
     let sr = s.sample_rate;
+    if !(sr.is_finite() && (8_000.0..=768_000.0).contains(&sr)) {
+        return Err(AppError::Config {
+            message: format!("sample_rate {sr} is out of range (8000..=768000)"),
+        });
+    }
     let all_enabled: Vec<PeqBand> = peq.iter().filter(|p| p.enabled).cloned().collect();
     let warnings = nyquist_warnings(target_curve, &all_enabled, sr);
     let enabled = realisable_peq(&all_enabled, sr);

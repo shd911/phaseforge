@@ -3,11 +3,15 @@ import { describe, it, expect } from "vitest";
 import {
   polarityPhase, polarityAmplitude, peqHandleDb, peqGainAfterDrag, pointInBox,
   fitMagRange, fitExportMagRange, sumGroupDelayMs, phaseSlopeDegPerHz, phaseEnteringSum,
+  sumHfRefDelaySeconds, shiftPhaseByRefDelay, maskStopbandPhase,
+  captureFreqSnapshotsFromChart, type FreqSnapLegendItem,
 } from "../plot-display";
 import { exportPhaseLabel } from "../export-metrics";
 import { buildLogGrid } from "../band-evaluator/grid";
 import { coherentSum } from "../band-evaluator/sum";
-import { computeGroupDelay, unwrapDegrees } from "../plot-helpers";
+import {
+  computeGroupDelay, unwrapDegrees, nestedSectionMagDb, bandNestedOverlayMagDb, subsonicMagDb,
+} from "../plot-helpers";
 import type { FilterConfig } from "../types";
 
 const wrap = (d: number) => d - 360 * Math.round(d / 360);
@@ -156,5 +160,198 @@ describe("phaseEnteringSum (b141.154)", () => {
         expect(Math.abs(d)).toBeLessThan(1e-6);
       }
     }
+  });
+});
+
+import { wrapPhase } from "../plot-helpers";
+
+describe("Σ HF phase reference delay & stopband phase masking (a7)", () => {
+  const freq = buildLogGrid(512, 20, 30000);
+
+  it("recovers flat 0° HF phase without wraps or null erasure even at 3.5 ms tweeter delay", () => {
+    // 2-way linear-phase crossover at 1700 Hz: woofer at 0 ms, tweeter delayed +0.96 ms
+    // plus 2.54 ms unremoved time-of-flight (total HF arrival = 3.50 ms).
+    const tof = 0.00254;
+    const fc = 1700;
+    const lpMag = freq.map((f) => -20 * Math.log10(1 + Math.pow(f / fc, 4)));
+    const hpMag = freq.map((f) => -20 * Math.log10(1 + Math.pow(fc / f, 4)));
+    const parts = [
+      { mag: lpMag, phase: freq.map((f) => wrap(-360 * f * (tof + 0.00096))), sign: 1 as const, delay: 0 },
+      { mag: hpMag, phase: freq.map((f) => wrap(-360 * f * tof)), sign: 1 as const, delay: 0.00096 },
+    ];
+    const sum = coherentSum(freq, parts)!;
+
+    // Raw wrapped phase is completely unreadable at HF (dozens of wraps + null gaps above 8 kHz)
+    const rawWrapped = wrapPhase(sum.phase);
+    const rawHfNulls = freq.filter((f, j) => f >= 10000 && rawWrapped[j] === null).length;
+    expect(rawHfNulls).toBeGreaterThan(30);
+
+    // Auto HF reference delay finds 3.50 ms and restores clean flat 0° across 2–30 kHz
+    const refSec = sumHfRefDelaySeconds(freq, parts, fc);
+    expect(refSec * 1000).toBeCloseTo(3.5, 2);
+
+    const cleanPhase = wrapPhase(shiftPhaseByRefDelay(freq, sum.phase, refSec));
+    for (let j = 0; j < freq.length; j++) {
+      if (freq[j] < 2000) continue;
+      expect(cleanPhase[j]).not.toBeNull();
+      expect(Math.abs(cleanPhase[j]!)).toBeLessThan(1.0);
+    }
+  });
+
+  it("keeps inverted HF polarity at ±180° without spiraling", () => {
+    const parts = [{
+      mag: freq.map(() => 0),
+      phase: freq.map(() => 0),
+      sign: -1 as const,
+      delay: 0.0012,
+    }];
+    const sum = coherentSum(freq, parts)!;
+    const refSec = sumHfRefDelaySeconds(freq, parts, 1700);
+    expect(refSec * 1000).toBeCloseTo(1.2, 3);
+    const shifted = shiftPhaseByRefDelay(freq, sum.phase, refSec);
+    for (let j = 0; j < freq.length; j++) {
+      if (freq[j] < 2000) continue;
+      expect(Math.abs(Math.abs(shifted[j]) - 180)).toBeLessThan(0.5);
+    }
+  });
+
+  it("masks per-band stopband phase below −45 dB of the band's peak", () => {
+    const mag = [0, -10, -44.9, -45.1, -90];
+    const ph: (number | null)[] = [0, -20, -90, 120, -170];
+    expect(maskStopbandPhase(mag, ph, 45)).toEqual([0, -20, -90, null, null]);
+  });
+});
+
+import { createStore } from "solid-js/store";
+
+describe("band АЧХ WYSIWYG snapshot capture & SolidJS store legend toggling (a8)", () => {
+  const palette = ["#a78bfa", "#f472b6", "#22d3ee"];
+
+  it("captures PEQ, FIR, and Thru-FIR (corrfir) — including when only Thru-FIR is visible", () => {
+    const chartData = [
+      [100, 1000, 10000],          // 0: freq
+      [null, 0.2, -0.1],           // 1: Measurement (native only)
+      [null, -1.5, 2.0],           // 2: PEQ
+      [null, 0.0, 0.1],            // 3: Corrected (native)
+      [null, -0.05, 0.35],         // 4: Corr FIR
+      [-24.0, -1.5, -0.2],         // 5: FIR
+      [-45, 0, 12],                // 6: Corr FIR °
+      [-12.0, null, null],         // 7: Corr (ext)
+    ];
+    const [legend, setLegend] = createStore<FreqSnapLegendItem[]>([
+      { label: "Measurement", visible: false, seriesIdx: 1, category: "measurement" },
+      { label: "PEQ", visible: false, seriesIdx: 2, category: "peq" },
+      { label: "Corrected", visible: true, seriesIdx: 3, category: "corrected" },
+      { label: "Corr FIR", visible: true, seriesIdx: 4, category: "corrfir" },
+      { label: "FIR", visible: false, seriesIdx: 5, category: "fir" },
+      { label: "Corr FIR \u00B0", visible: true, seriesIdx: 6, category: "corrfir" },
+      { label: "Corr (ext)", visible: true, seriesIdx: 7, category: "corrected" },
+    ]);
+
+    // Toggling "corrected" off via predicate toggles BOTH native and (ext) on a SolidJS store
+    for (let i = 0; i < legend.length; i++) {
+      if (legend[i].category === "corrected" && !legend[i].label.endsWith("\u00B0")) {
+        setLegend(i, "visible", false);
+      }
+    }
+    expect(legend.filter((e) => e.category === "corrected").every((e) => !e.visible)).toBe(true);
+
+    // Only Thru-FIR (Corr FIR + Corr FIR °) is visible → Snap 1 captures it cleanly!
+    const snaps1 = captureFreqSnapshotsFromChart(chartData, legend, [], palette);
+    expect(snaps1).not.toBeNull();
+    expect(snaps1).toHaveLength(1);
+    expect(snaps1![0]).toEqual({
+      label: "Snap 1",
+      freq: [100, 1000, 10000],
+      mag: [null, -0.05, 0.35],
+      phase: [-45, 0, 12],
+      color: "#a78bfa",
+      alreadyNormalized: true,
+    });
+
+    // Turn Corrected (+ ext) and FIR on, plus an existing snapshot entry in legend:
+    // Snap 2 captures Corrected (merged with ext) + Thru-FIR + FIR without re-capturing Snap 1!
+    for (let i = 0; i < legend.length; i++) {
+      if (legend[i].category === "corrected" || legend[i].category === "fir") {
+        setLegend(i, "visible", true);
+      }
+    }
+    const legendWithSnap: FreqSnapLegendItem[] = [
+      ...legend,
+      { label: "Snap 1", visible: true, seriesIdx: 4, category: "snapshot" },
+      { label: "Snap 1 \u00B0", visible: true, seriesIdx: 6, category: "snapshot" },
+    ];
+    const snaps2 = captureFreqSnapshotsFromChart(chartData, legendWithSnap, snaps1!, palette);
+    expect(snaps2).not.toBeNull();
+    expect(snaps2!.map((s) => s.label)).toEqual([
+      "Snap 1",
+      "Snap 2 Corr",
+      "Snap 2 FIR\u00D7Meas",
+      "Snap 2 FIR",
+    ]);
+    // Merged native Corrected [null, 0.0, 0.1] + Corr (ext) [-12.0, null, null]
+    expect(snaps2![1].mag).toEqual([-12.0, 0.0, 0.1]);
+    expect(snaps2![1].color).toBe("#f472b6");
+    expect(snaps2![3].mag).toEqual([-24.0, -1.5, -0.2]);
+  });
+
+  it("supports phase-only snapshots and returns null when all live curves are hidden", () => {
+    const chartData = [
+      [100, 1000],
+      [0, -3],
+      [-90, 45],
+    ];
+    const legend: FreqSnapLegendItem[] = [
+      { label: "FIR", visible: false, seriesIdx: 1, category: "fir" },
+      { label: "FIR \u00B0", visible: true, seriesIdx: 2, category: "fir" },
+    ];
+    const phSnap = captureFreqSnapshotsFromChart(chartData, legend, [], palette);
+    expect(phSnap).toHaveLength(1);
+    expect(phSnap![0].mag).toEqual([]);
+    expect(phSnap![0].phase).toEqual([-90, 45]);
+
+    const hidden = legend.map((e) => ({ ...e, visible: false }));
+    expect(captureFreqSnapshotsFromChart(chartData, hidden, phSnap!, palette)).toBeNull();
+  });
+});
+
+describe("Σ protective & nested filter curve overlays (a9)", () => {
+  it("evaluates Linkwitz-Riley and Gaussian nested sections at −6.02 dB at fc and combines HP+LP nested overlays", () => {
+    const lr2: FilterConfig = {
+      filter_type: "LinkwitzRiley", order: 2, freq_hz: 400, shape: null, linear_phase: true, q: null,
+    };
+    const gauss: FilterConfig = {
+      filter_type: "Gaussian", order: 2, freq_hz: 1700, shape: 1.5, linear_phase: true, q: null,
+    };
+
+    // At fc, both LR and Gaussian LP/HP hit −6.0206 dB (amplitude 0.5)
+    expect(nestedSectionMagDb([400], lr2, true)[0]).toBeCloseTo(-6.0206, 3);
+    expect(nestedSectionMagDb([400], lr2, false)[0]).toBeCloseTo(-6.0206, 3);
+    expect(nestedSectionMagDb([1700], gauss, true)[0]).toBeCloseTo(-6.0206, 3);
+    expect(nestedSectionMagDb([1700], gauss, false)[0]).toBeCloseTo(-6.0206, 3);
+
+    // Band 2 (95–400 Hz) carrying nested HP @ 40 Hz (or LP @ 1700 Hz) anchored to reference_level_db = 80
+    const hpWithNested: FilterConfig = {
+      ...lr2, freq_hz: 400, nested: [{ ...lr2, freq_hz: 95 }],
+    };
+    const lpWithNested: FilterConfig = {
+      ...gauss, freq_hz: 1700, nested: [{ ...gauss, freq_hz: 6000 }],
+    };
+    const overlay = bandNestedOverlayMagDb([95, 1000, 6000], hpWithNested, lpWithNested, 80);
+    expect(overlay).not.toBeNull();
+    expect(overlay!.summary).toBe("HP 95 + LP 6000");
+    // At 1 kHz (well inside 95..6000 Hz passband), overlay sits near 80 dB
+    expect(overlay!.mag[1]).toBeGreaterThan(79.9);
+    expect(overlay!.mag[1]).toBeLessThanOrEqual(80.0);
+    // At 95 Hz and 6000 Hz, nested sections drop by ~6.02 dB from 80 dB
+    expect(overlay!.mag[0]).toBeCloseTo(80 - 6.0206, 2);
+    expect(overlay!.mag[2]).toBeCloseTo(80 - 6.0206, 2);
+
+    // Non-linear-phase filters or bands without nested sections return null
+    expect(bandNestedOverlayMagDb([1000], { ...hpWithNested, linear_phase: false }, null, 0)).toBeNull();
+    expect(bandNestedOverlayMagDb([1000], lr2, gauss, 0)).toBeNull();
+
+    // Subsonic Butterworth 8th-order (48 dB/oct) hits −3.01 dB at fc/8
+    expect(subsonicMagDb([50], 50)[0]).toBeCloseTo(-3.0103, 3);
   });
 });

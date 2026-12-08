@@ -4,7 +4,7 @@
 import { createSignal, For, Show, onCleanup, onMount, type JSX } from "solid-js";
 import type { ExportMetrics } from "../stores/bands";
 import { STATUS_GOOD, STATUS_WARN, STATUS_BAD } from "../lib/plot-helpers";
-import { FLOOR_BAD_DB, FLOOR_GOOD_DB, FLOOR_MARGIN_DB, PRE_RING_DB } from "../lib/export-metrics";
+import { FLOOR_BAD_DB, FLOOR_GOOD_DB, FLOOR_MARGIN_DB, PRE_RING_DB, localizePhaseLabel } from "../lib/export-metrics";
 import { L, isEn, plural } from "../lib/i18n";
 
 const POPOVER_W = 340;
@@ -265,15 +265,11 @@ export default function ExportMetricsBar(props: { m: ExportMetrics }) {
   ];
 
   return (
-    <div ref={root} class="export-metrics" style={{
-      display: "flex", "flex-wrap": "wrap", gap: "6px 14px",
-      padding: "3px 8px", "font-size": "var(--fs-sm)", color: "#b0b0bc",
-      "border-top": "1px solid #2a2a35",
-    }}>
+    <div ref={root} class="export-metrics">
       <span>{m().taps} {plural(m().taps, ["отсчёт", "отсчёта", "отсчётов"], ["tap", "taps"])}</span>
       <span>{m().sampleRate / 1000} {L("кГц", "kHz")}</span>
       <span>{m().window}</span>
-      <span>{m().phaseLabel}</span>
+      <span>{localizePhaseLabel(m().phaseLabel)}</span>
       <For each={items.slice(0, -2)}>{(it) => <MetricItem it={it} />}</For>
       <Show when={m().peqCount > 0}>
         <span>PEQ: {m().peqCount}</span>

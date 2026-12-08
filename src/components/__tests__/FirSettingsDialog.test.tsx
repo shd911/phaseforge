@@ -3,8 +3,14 @@
 import { describe, it, expect, vi, afterEach } from "vitest";
 import { render } from "solid-js/web";
 
-const store = vi.hoisted(() => ({ iter: 3, boost: 24, floor: -150, weight: true, spl: 105 }));
+const store = vi.hoisted(() => ({
+  sr: 48000, taps: 65536, win: "Blackman",
+  iter: 3, boost: 24, floor: -150, weight: true, spl: 105,
+}));
 vi.mock("../../stores/bands", () => ({
+  exportSampleRate: () => store.sr, setExportSampleRate: (v: number) => { store.sr = v; },
+  exportTaps: () => store.taps, setExportTaps: (v: number) => { store.taps = v; },
+  exportWindow: () => store.win, setExportWindow: (v: string) => { store.win = v; },
   firIterations: () => store.iter, setFirIterations: (v: number) => { store.iter = v; },
   firFreqWeighting: () => store.weight, setFirFreqWeighting: (v: boolean) => { store.weight = v; },
   firMaxBoost: () => store.boost, setFirMaxBoost: (v: number) => { store.boost = v; },
@@ -17,7 +23,7 @@ import FirSettingsDialog, { openFirSettings, closeFirSettings } from "../FirSett
 let dispose: (() => void) | undefined;
 afterEach(() => {
   closeFirSettings(); dispose?.(); dispose = undefined; document.body.innerHTML = "";
-  Object.assign(store, { iter: 3, boost: 24, floor: -150, weight: true });
+  Object.assign(store, { sr: 48000, taps: 65536, win: "Blackman", iter: 3, boost: 24, floor: -150, weight: true, spl: 105 });
 });
 
 function mount() {
@@ -86,5 +92,29 @@ describe("FirSettingsDialog", () => {
     expect(bits.value).toBe("6.6");
     apply();
     expect(store.floor).toBe(-40);
+  });
+
+  it("edits project-wide sample rate, filter length (taps), and window in one dialog (a4)", () => {
+    mount();
+    const sr = document.querySelector("#fir-sample-rate") as HTMLSelectElement;
+    const taps = document.querySelector("#fir-taps") as HTMLSelectElement;
+    const win = document.querySelector("#fir-window") as HTMLSelectElement;
+    expect(sr.value).toBe("48000");
+    expect(taps.value).toBe("65536");
+    expect(win.value).toBe("Blackman");
+
+    sr.value = "96000";
+    sr.dispatchEvent(new Event("change", { bubbles: true }));
+    taps.value = "131072";
+    taps.dispatchEvent(new Event("change", { bubbles: true }));
+    win.value = "Kaiser";
+    win.dispatchEvent(new Event("change", { bubbles: true }));
+
+    // Before Apply, store remains untouched
+    expect(store.sr).toBe(48000);
+    apply();
+    expect(store.sr).toBe(96000);
+    expect(store.taps).toBe(131072);
+    expect(store.win).toBe("Kaiser");
   });
 });

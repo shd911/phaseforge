@@ -103,8 +103,16 @@
      "subsonic_protect": null,
      "complementary": false
     },
-    "low_shelf": null,
-    "high_shelf": null
+    "low_shelf": {
+     "freq_hz": 110,
+     "gain_db": 3,
+     "q": 0.71
+    },
+    "high_shelf": {
+     "freq_hz": 4500,
+     "gain_db": -2,
+     "q": 0.71
+    }
    },
    "target_enabled": true,
    "inverted": false,
@@ -171,8 +179,16 @@
     "shaping": {
      "tilt_db_per_octave": -0.5,
      "tilt_ref_freq": 1000,
-     "low_shelf": null,
-     "high_shelf": null
+     "low_shelf": {
+      "freq_hz": 110,
+      "gain_db": 3,
+      "q": 0.71
+     },
+     "high_shelf": {
+      "freq_hz": 4500,
+      "gain_db": -2,
+      "q": 0.71
+     }
     },
     "reference_level_db": 0,
     "measurement_key": "4:2d8e3dc8"

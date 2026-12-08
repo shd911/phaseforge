@@ -16,8 +16,10 @@
 import type { BandState } from "../../stores/bands";
 import type { BandEvalRequest } from "./evaluate";
 import type { SumEvalOptions } from "./sum";
+import { onLangChange } from "../i18n";
 
 const CACHE_CAP = 32;
+const MAX_CACHED_IMPULSE_FLOATS = 6_000_000; // ~48 MB cap for 1024K-tap impulses
 const store = new Map<string, unknown>();
 /** Pending computations by key: a second identical request while the first
  *  is still running (Export-tab render + "Export WAV" click) shares the
@@ -117,6 +119,13 @@ function cloneOut<T>(v: T): T {
   }
 }
 
+function impulseLenOf(v: unknown): number {
+  const imp = (v as { fir?: { impulse?: number[] } } | null)?.fir?.impulse;
+  return Array.isArray(imp) ? imp.length : 0;
+}
+
+let cachedImpulseFloats = 0;
+
 export async function memoEval<T>(key: string, compute: () => Promise<T>): Promise<T> {
   const hit = store.get(key);
   if (hit !== undefined) {
@@ -131,9 +140,16 @@ export async function memoEval<T>(key: string, compute: () => Promise<T>): Promi
   inflight.set(key, p);
   try {
     const result = await p;
+    if (store.has(key)) {
+      cachedImpulseFloats -= impulseLenOf(store.get(key));
+      store.delete(key);
+    }
     store.set(key, result);
-    if (store.size > CACHE_CAP) {
-      store.delete(store.keys().next().value as string);
+    cachedImpulseFloats += impulseLenOf(result);
+    while (store.size > CACHE_CAP || (store.size > 1 && cachedImpulseFloats > MAX_CACHED_IMPULSE_FLOATS)) {
+      const oldestKey = store.keys().next().value as string;
+      cachedImpulseFloats -= impulseLenOf(store.get(oldestKey));
+      store.delete(oldestKey);
     }
     return cloneOut(result);
   } finally {
@@ -144,4 +160,7 @@ export async function memoEval<T>(key: string, compute: () => Promise<T>): Promi
 export function clearBandEvalCache(): void {
   store.clear();
   inflight.clear();
+  cachedImpulseFloats = 0;
 }
+
+onLangChange(clearBandEvalCache);

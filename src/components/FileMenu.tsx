@@ -8,8 +8,8 @@ import {
   newProject,
   projectDir,
 } from "../lib/project-io";
-import { isDirty } from "../stores/bands";
 import { openVersionsDialog } from "./VersionsDialog";
+import { openConvolverSummary } from "./ConvolverSummaryDialog";
 import { showToast } from "../lib/toast";
 import { L } from "../lib/i18n";
 
@@ -116,7 +116,7 @@ export default function FileMenu() {
         class={`tb-btn file-menu-trigger ${isOpen() ? "active" : ""}`}
         onClick={toggleMenu}
       >
-        {L("Файл", "File")}{isDirty() ? " \u2022" : ""}
+        {L("Файл", "File")}
       </button>
 
       <Show when={isOpen()}>
@@ -220,6 +220,14 @@ export default function FileMenu() {
           >
             <span class="file-menu-label">{L("Версии…", "Versions…")}</span>
             <span class="file-menu-shortcut">{"\u21E7\u2318"}V</span>
+          </button>
+
+          <button
+            class="file-menu-item"
+            onClick={() => { closeMenu(); openConvolverSummary(); }}
+            title={L("Сводка для конвольвера и экспорт WAV всех полос", "Convolver summary and batch WAV export")}
+          >
+            <span class="file-menu-label">{L("Экспорт всех WAV / Сводка…", "Export all WAVs / Summary…")}</span>
           </button>
 
           <div class="file-menu-sep" />

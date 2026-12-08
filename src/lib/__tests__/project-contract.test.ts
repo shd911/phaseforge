@@ -16,8 +16,8 @@ const fs: { readFileSync(u: URL, enc: string): string; writeFileSync(u: URL, d: 
 const HERE = import.meta.url;
 import {
   appState, addBand, setBandMeasurement, setBandPeqBands, setBandPeqOptimizedTarget,
-  setBandTilt, setAlignmentDelay, addExclusionZone, setBandHighPass, setBandLowPass,
-  setNestedCrossovers, toggleBandLinked,
+  setBandTilt, setBandLowShelf, setBandHighShelf, setAlignmentDelay, addExclusionZone,
+  setBandHighPass, setBandLowPass, setNestedCrossovers, toggleBandLinked,
 } from "../../stores/bands";
 import { captureOptimizedTarget } from "../../stores/peq-optimize";
 import { buildProjectData } from "../project-io";
@@ -35,6 +35,8 @@ describe("project schema contract (TS → Rust)", () => {
     setBandHighPass(b.id, { filter_type: "Gaussian", order: 4, freq_hz: 80, shape: 1.2, linear_phase: false, q: null, subsonic_protect: true } as any);
     setBandLowPass(b.id, { filter_type: "Custom", order: 2, freq_hz: 2500, shape: null, linear_phase: true, q: 0.6 } as any);
     setBandTilt(b.id, -0.5);
+    setBandLowShelf(b.id, { freq_hz: 110, gain_db: 3.0, q: 0.71 });
+    setBandHighShelf(b.id, { freq_hz: 4500, gain_db: -2.0, q: 0.71 });
     setBandPeqBands(b.id, [
       { freq_hz: 40, gain_db: -3, q: 4, enabled: true, filter_type: "Peaking" },
       { freq_hz: 9000, gain_db: 1.5, q: 0.8, enabled: false, filter_type: "HighShelf" },
