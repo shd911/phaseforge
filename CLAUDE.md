@@ -292,12 +292,13 @@
   (`withCrossoverOf` clears the partner). Everything goes through
   `target::evaluate`, so plot, Corrected and FIR agree. Pinned by the
   `LinComp` rows of `export_matrix_4way.rs` (design ±0.01 dB, files ±0.05 dB).
-- **Nested crossovers** (b141.134, `lib/nested-crossovers.ts`, `FilterConfig::nested`,
-  `nestedCrossovers` setting, «Вложенные» beside the link): a tree of pairs that
+- **Nested crossovers** (b141.134, b142.1, `lib/nested-crossovers.ts`, `FilterConfig::nested`,
+  `nestedCrossovers` + `nestedCrossoversMode` settings, «Вложенные» + tree selector): a tree of pairs that
   sum to 1 sums to exactly 1, so a band also carries the LPs/HPs of other
-  crossovers and stops leaking past its neighbour. The tree branches from the
-  centre and lives in TS; Rust only multiplies `nested` into the section's
-  magnitude (`target::section_response`, linear sections only). `nested` is
+  crossovers and stops leaking past its neighbour. Four topologies (`center`, `low_first`,
+  `high_first`, `edges`) live in TS; Rust only multiplies `nested` into the section's
+  magnitude (`target::section_response`, linear sections only), and `section_ring` spans
+  gammatone channels across `min..max` of own + nested corners. `nested` is
   DERIVED: a `createComputed` in stores/bands.ts rewrites it from the crossovers
   and the flag (it reads `nested` too, so an undo gets re-derived) and does not
   mark the project dirty. Changed lists bump `bandsVersion` (b141.136): the plot redraws on it

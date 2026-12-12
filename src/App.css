@@ -193,9 +193,40 @@ body {
   margin: 0 !important;
   white-space: nowrap;
 }
+.nested-xo-compact {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  width: 100%;
+}
 .nested-xo-compact .fb-check-label {
   font-size: var(--fs-xs);
   font-weight: 500;
+}
+.nested-xo-mode-select {
+  height: 18px;
+  padding: 0 2px;
+  border-radius: 3px;
+  border: 1px solid var(--border);
+  background: var(--bg-secondary);
+  color: var(--text-primary);
+  font-family: var(--sans);
+  font-size: var(--fs-xs);
+  cursor: pointer;
+  flex-shrink: 0;
+}
+.nested-xo-mode-select:disabled {
+  cursor: not-allowed;
+}
+.nested-xo-compact .nested-xo-mode-select {
+  width: 68px;
+}
+.nested-xo-bar .nested-xo-mode-select {
+  margin-left: auto;
+}
+.nested-xo-bar .nested-xo-mode-select + .nested-xo-inline-warn {
+  flex: 1;
 }
 .nested-xo-inactive .fb-check-label {
   color: var(--warn-amber-text);
@@ -2951,7 +2982,7 @@ input[type="checkbox"]:focus-visible {
   white-space: nowrap;
 }
 .ss-head { height: 24px; font-family: var(--sans); font-size: var(--fs-base); font-weight: 600; color: var(--text-primary); }
-.ss-labels { width: 92px; }
+.ss-labels { width: 152px; }
 .ss-labels .ss-cell { justify-content: flex-start; font-family: var(--sans); font-size: var(--fs-base); }
 .ss-label-btn, .ss-head-btn, .ss-band-name, .ss-eye, .ss-peq {
   border: none;

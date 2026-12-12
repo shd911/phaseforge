@@ -2,7 +2,7 @@ import { createStore, reconcile } from "solid-js/store";
 import { createSignal, batch, untrack, createRoot, createEffect, createComputed, on, type Accessor } from "solid-js";
 import type { Measurement, TargetCurve, ShelfConfig, MergeConfig, PeqBand, FirResult, WindowType, ExclusionZone, AnalysisResult, PeqOptimizedTarget, FilterConfig } from "../lib/types";
 import { MEASUREMENT_COLORS, cloneFilterConfig, withCrossoverOf, F_MIN_WORK, F_MAX_WORK } from "../lib/types";
-import { nestedCrossoverSections } from "../lib/nested-crossovers";
+import { nestedCrossoverSections, type NestedCrossoverMode } from "../lib/nested-crossovers";
 import {
   pushHistory,
   registerHistoryHooks,
@@ -1062,6 +1062,8 @@ export const [exportWindow, setExportWindow] = settingSignal<WindowType>("Blackm
 export const [exportHybridPhase, setExportHybridPhase] = settingSignal(false);
 /** b141.134: nested crossovers, off by default (lib/nested-crossovers.ts). */
 export const [nestedCrossovers, setNestedCrossovers] = settingSignal(false);
+/** b142.1: binary tree topology for nested crossovers (default "center"). */
+export const [nestedCrossoversMode, setNestedCrossoversMode] = settingSignal<NestedCrossoverMode>("center");
 
 // FIR optimization settings
 export const [firIterations, setFirIterations] = settingSignal(3);
@@ -1189,7 +1191,7 @@ export function markDirty() {
 // b141.136: changed lists are band content, and the plot redraws on
 // `bandsVersion` only — the flag's own setter does not move it.
 createRoot(() => createComputed(() => {
-  const wanted = nestedCrossoverSections(state.bands, nestedCrossovers());
+  const wanted = nestedCrossoverSections(state.bands, nestedCrossovers(), nestedCrossoversMode());
   let changed = false;
   wanted.forEach((w, i) => {
     for (const [key, list] of [["high_pass", w.hp], ["low_pass", w.lp]] as const) {

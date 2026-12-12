@@ -10,6 +10,7 @@ import SumStrip, { type SumStripProps } from "../SumStrip";
 import {
   appState, addBand, removeBand, setBandHighPass, setBandLowPass, toggleBandLinked, toggleBandInverted,
   setNestedCrossovers,
+  setNestedCrossoversMode,
 } from "../../stores/bands";
 import type { FilterConfig } from "../../lib/types";
 
@@ -217,8 +218,21 @@ describe("SumStrip", () => {
     try {
       expect(merged()[0].querySelector(".fb-meta-slot")?.textContent).toContain("+ ФНЧ 400 Гц");
       expect(merged()[2].querySelector(".fb-meta-slot")?.textContent).toContain("+ ФВЧ 400 Гц");
+
+      // Switch tree direction via the header dropdown to "low_first" (Снизу ↑) and "edges" (Края ↔)
+      const modeSel = document.querySelector(".ss-labels .ss-head select.nested-xo-mode-select") as HTMLSelectElement;
+      expect(modeSel).not.toBeNull();
+      modeSel.value = "low_first";
+      modeSel.dispatchEvent(new Event("change", { bubbles: true }));
+      expect(merged()[1].querySelector(".fb-meta-slot")?.textContent).toContain("+ ФВЧ 95 Гц");
+      expect(merged()[2].querySelector(".fb-meta-slot")?.textContent).toContain("+ ФВЧ 95, 400 Гц");
+
+      modeSel.value = "edges";
+      modeSel.dispatchEvent(new Event("change", { bubbles: true }));
+      expect(merged()[1].querySelector(".fb-meta-slot")?.textContent).toContain("+ ФНЧ 1700 Гц · + ФВЧ 95 Гц");
     } finally {
       setNestedCrossovers(false);
+      setNestedCrossoversMode("center");
     }
   });
 });

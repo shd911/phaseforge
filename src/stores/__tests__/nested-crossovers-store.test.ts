@@ -3,7 +3,7 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import {
   appState, addBand, setBandHighPass, setBandLowPass, toggleBandLinked, setNestedCrossovers,
-  nestedCrossovers, removeBand, setBandTilt, bandsVersion,
+  nestedCrossovers, nestedCrossoversMode, setNestedCrossoversMode, removeBand, setBandTilt, bandsVersion,
 } from "../bands";
 import { peqStaleReason, captureOptimizedTarget } from "../peq-optimize";
 import { undo } from "../history";
@@ -34,7 +34,10 @@ const lpNested = (i: number) => (appState.bands[i].target.low_pass?.nested ?? []
 const hpNested = (i: number) => (appState.bands[i].target.high_pass?.nested ?? []).map((n) => n.freq_hz);
 
 describe("nested crossovers in the store", () => {
-  beforeEach(() => setNestedCrossovers(false));
+  beforeEach(() => {
+    setNestedCrossovers(false);
+    setNestedCrossoversMode("center");
+  });
 
   it("off leaves no key on the target", () => {
     fourBands();
@@ -122,5 +125,33 @@ describe("nested crossovers in the store", () => {
     const c = cloneFilterConfig(appState.bands[0].target.low_pass!);
     expect(c.nested?.map((n) => n.freq_hz)).toEqual([500]);
     expect(c.nested![0]).not.toBe(appState.bands[0].target.low_pass!.nested![0]);
+  });
+
+  it("switching nestedCrossoversMode updates 4-way bands, bumps bandsVersion and marks PEQ stale (b142.1)", () => {
+    fourBands([95, 300, 1700]);
+    setNestedCrossovers(true);
+    expect(nestedCrossoversMode()).toBe("center");
+    expect(lpNested(0)).toEqual([300]);
+    expect(hpNested(2)).toEqual([]);
+    expect(hpNested(3)).toEqual([300]);
+
+    const snap2 = captureOptimizedTarget(appState.bands[2]);
+    const v0 = bandsVersion();
+    setNestedCrossoversMode("low_first");
+    expect(bandsVersion()).toBe(v0 + 1);
+    expect(lpNested(0)).toEqual([]);
+    expect(hpNested(2)).toEqual([95]);
+    expect(hpNested(3)).toEqual([95, 300]);
+    expect(ringZone(appState.bands[2] as any).hz).toBe(95);
+    expect(peqStaleReason({
+      ...appState.bands[2],
+      peqBands: [{ freq_hz: 400, gain_db: -2, q: 2, enabled: true, filter_type: "Peaking" }],
+      peqOptimizedTarget: snap2,
+    } as any)).not.toBeNull();
+
+    setNestedCrossoversMode("edges");
+    expect(lpNested(1)).toEqual([1700]);
+    expect(hpNested(2)).toEqual([95]);
+    expect(hpNested(3)).toEqual([95]);
   });
 });

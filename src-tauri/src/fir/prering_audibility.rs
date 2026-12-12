@@ -66,19 +66,33 @@ fn erb(f: f64) -> f64 { 24.7 * (4.37 * f / 1000.0 + 1.0) }
 fn cam(f: f64) -> f64 { 21.4 * (4.37 * f / 1000.0 + 1.0).log10() }
 fn cam_inv(c: f64) -> f64 { (10f64.powf(c / 21.4) - 1.0) * 1000.0 / 4.37 }
 
-/// Channel centres fc·2^−1.5 … fc·2^1, ½ ERB apart.
-pub fn channels(fc: f64, nyquist: f64) -> Vec<f64> {
-    let (c0, c1) = (cam(fc * 2f64.powf(-1.5)), cam((fc * 2.0).min(0.95 * nyquist)));
+/// Channel centres fc_lo·2^−1.5 … fc_hi·2^1, ½ ERB apart.
+pub fn channels_range(fc_lo: f64, fc_hi: f64, nyquist: f64) -> Vec<f64> {
+    let lo = fc_lo.min(fc_hi);
+    let hi = fc_lo.max(fc_hi);
+    let (c0, c1) = (cam(lo * 2f64.powf(-1.5)), cam((hi * 2.0).min(0.95 * nyquist)));
     let mut v = Vec::new();
     let mut c = c0;
     while c <= c1 + 1e-9 { v.push(cam_inv(c)); c += 0.5; }
     v
 }
 
+/// Channel centres fc·2^−1.5 … fc·2^1, ½ ERB apart.
+pub fn channels(fc: f64, nyquist: f64) -> Vec<f64> {
+    channels_range(fc, fc, nyquist)
+}
+
 /// `h`: the section's impulse at `sr`, any scale (normalised to its peak
 /// here); `edge`: first sample of its main lobe (`section_ring::first_pre_lobe`),
 /// None when it has no pre-lobe.
 pub fn pre_ring_audibility(h: &[f64], sr: f64, fc: f64, edge: Option<usize>) -> PreRingAudibility {
+    pre_ring_audibility_range(h, sr, fc, fc, edge)
+}
+
+/// Same as [`pre_ring_audibility`], spanning `fc_lo..=fc_hi` when a section
+/// carries nested crossover sections at other corners (b142.1).
+pub fn pre_ring_audibility_range(h: &[f64], sr: f64, fc_lo: f64, fc_hi: f64, edge: Option<usize>) -> PreRingAudibility {
+    let fc = fc_hi;
     let n = h.len();
     let (p, peak) = h.iter().enumerate().fold((0, 0.0f64), |(i, m), (k, v)| if v.abs() > m { (k, v.abs()) } else { (i, m) });
     let Some(edge) = edge.filter(|&e| e <= p) else {
@@ -90,7 +104,7 @@ pub fn pre_ring_audibility(h: &[f64], sr: f64, fc: f64, edge: Option<usize>) -> 
     let ifft = planner.plan_fft_inverse(n);
     let mut rel_db = [NONE_DB; 3];
     let mut best2 = (NONE_DB, fc);
-    for fk in channels(fc, sr / 2.0) {
+    for fk in channels_range(fc_lo, fc_hi, sr / 2.0) {
         let b = 1.019 * erb(fk);
         // Causal complex gammatone, unit gain at fk: 1/(1 + j(f − fk)/b)^4 on
         // EVERY bin, negative frequencies included (k > n/2 is f < 0). Zeroing

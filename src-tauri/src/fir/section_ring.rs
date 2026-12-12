@@ -23,7 +23,7 @@ use serde::Serialize;
 use std::f64::consts::PI;
 
 use super::band::target_hilbert_phase;
-use super::prering_audibility::{pre_ring_audibility, PreRingAudibility};
+use super::prering_audibility::{pre_ring_audibility_range, PreRingAudibility};
 use crate::target::{self, FilterConfig, FilterType, TargetCurve};
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -123,7 +123,10 @@ pub fn section_ring(cfg: &FilterConfig, is_low_pass: bool, sample_rate: f64) -> 
             let ms = |s: usize| s as f64 / sample_rate * 1000.0;
             let lobe = if cfg.linear_phase { first_pre_lobe(&h) } else { None };
             let pre_lobe_db = lobe.map(|(_, db)| db);
-            let audibility = cfg.linear_phase.then(|| pre_ring_audibility(&h, sample_rate, cfg.freq_hz, lobe.map(|(e, _)| e)));
+            let (fc_lo, fc_hi) = cfg.nested.iter()
+                .filter(|n| n.freq_hz.is_finite() && n.freq_hz > 0.0)
+                .fold((cfg.freq_hz, cfg.freq_hz), |(lo, hi), n| (lo.min(n.freq_hz), hi.max(n.freq_hz)));
+            let audibility = cfg.linear_phase.then(|| pre_ring_audibility_range(&h, sample_rate, fc_lo, fc_hi, lobe.map(|(e, _)| e)));
             return Ok(SectionRing { post_60_ms: ms(a60), post_100_ms: ms(a100), pre_60_ms: ms(b60),
                 pre_100_ms: ms(b100), lower_bound: !fits, pre_lobe_db, audibility });
         }
@@ -249,5 +252,24 @@ mod tests {
         let ratio = lo.post_60_ms / hi.post_60_ms;
         assert!((ratio - 10.0).abs() < 1.5, "100 Hz / 1 kHz ring ratio {ratio:.2}");
         assert!(steep.post_60_ms > 1.5 * lo.post_60_ms);
+    }
+
+    /// b142.1: a high section carrying a nested low LR section scans auditory
+    /// channels down to the nested corner (below 400·2^−1.5 = 141 Hz) instead
+    /// of only around its own fc.
+    #[test]
+    fn nested_low_hp_audibility_scans_nested_corner() {
+        let mut high = FilterConfig {
+            filter_type: FilterType::Gaussian, order: 1, freq_hz: 400.0, shape: Some(1.0),
+            linear_phase: true, q: None, subsonic_protect: None, complementary: false,
+            nested: vec![cfg(FilterType::LinkwitzRiley, 4, 95.0, true)],
+        };
+        let with_nested = section_ring(&high, false, 48_000.0).unwrap();
+        let aud = with_nested.audibility.expect("linear phase audibility");
+        assert!(aud.edge_ms.is_some(), "expected nested LR48 pre-lobe to be detected");
+        assert!(aud.channel_hz < 140.0, "expected 95 Hz nested LR48 (< 141 Hz) to dominate channel_hz, got {}", aud.channel_hz);
+        high.nested.clear();
+        let plain = section_ring(&high, false, 48_000.0).unwrap().audibility.unwrap();
+        assert_eq!(plain.edge_ms, None, "plain 400 Hz Gauss M1.0 has no pre-lobe");
     }
 }

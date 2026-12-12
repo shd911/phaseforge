@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { hasNestableRun, nestedCrossoverSections } from "../nested-crossovers";
+import { hasNestableRun, NESTED_CROSSOVER_MODES, nestedCrossoverSections, type NestedCrossoverMode } from "../nested-crossovers";
 import type { FilterConfig } from "../types";
 
 const sec = (freq_hz: number, over: Partial<FilterConfig> = {}): FilterConfig => ({
@@ -19,9 +19,9 @@ function chain(xo: number[], over: (i: number) => Partial<FilterConfig> = () => 
 const freqs = (v: FilterConfig[]) => v.map((f) => f.freq_hz);
 
 /** Sum of the tree at `f` with LP = 1/(1+(f/fc)²), HP = 1 − LP: LR1 on zero phase. */
-function sumAt(bands: ReturnType<typeof chain>, f: number): number {
+function sumAt(bands: ReturnType<typeof chain>, f: number, mode: NestedCrossoverMode = "center"): number {
   const lp = (fc: number) => 1 / (1 + (f / fc) ** 2);
-  const nested = nestedCrossoverSections(bands, true);
+  const nested = nestedCrossoverSections(bands, true, mode);
   let sum = 0;
   bands.forEach((b, i) => {
     let v = 1;
@@ -41,10 +41,31 @@ describe("nested crossovers", () => {
     expect(s.map((b) => freqs(b.hp))).toEqual([[], [], [], [], [800]]);
   });
 
-  it("sums to exactly 1 for any number of bands", () => {
-    for (const xo of [[100, 1000], [70, 220, 800], [70, 220, 800, 2500], [50, 100, 200, 400, 800, 1600, 3200]]) {
-      for (const f of [20, 80, 300, 1000, 5000, 20000]) {
-        expect(sumAt(chain(xo), f)).toBeCloseTo(1, 12);
+  it("branches according to the selected tree mode on a 4-way chain (b142.1)", () => {
+    const four = chain([95, 300, 1700]);
+    const c = nestedCrossoverSections(four, true, "center");
+    expect(c.map((b) => freqs(b.lp))).toEqual([[300], [], [], []]);
+    expect(c.map((b) => freqs(b.hp))).toEqual([[], [], [], [300]]);
+
+    const lo = nestedCrossoverSections(four, true, "low_first");
+    expect(lo.map((b) => freqs(b.lp))).toEqual([[], [], [], []]);
+    expect(lo.map((b) => freqs(b.hp))).toEqual([[], [], [95], [95, 300]]);
+
+    const hi = nestedCrossoverSections(four, true, "high_first");
+    expect(hi.map((b) => freqs(b.lp))).toEqual([[300, 1700], [1700], [], []]);
+    expect(hi.map((b) => freqs(b.hp))).toEqual([[], [], [], []]);
+
+    const ed = nestedCrossoverSections(four, true, "edges");
+    expect(ed.map((b) => freqs(b.lp))).toEqual([[], [1700], [], []]);
+    expect(ed.map((b) => freqs(b.hp))).toEqual([[], [], [95], [95]]);
+  });
+
+  it("sums to exactly 1 for any number of bands across all tree modes", () => {
+    for (const mode of NESTED_CROSSOVER_MODES) {
+      for (const xo of [[100, 1000], [70, 220, 800], [70, 220, 800, 2500], [50, 100, 200, 400, 800, 1600, 3200]]) {
+        for (const f of [20, 80, 300, 1000, 5000, 20000]) {
+          expect(sumAt(chain(xo), f, mode)).toBeCloseTo(1, 12);
+        }
       }
     }
   });

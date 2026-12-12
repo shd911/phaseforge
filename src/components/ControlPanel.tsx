@@ -1,7 +1,7 @@
 import { createSignal, createEffect, createMemo, onCleanup, untrack, Show } from "solid-js";
 import { unwrap } from "solid-js/store";
 import type { FilterType, FilterConfig, ShelfConfig, PeqBand, PeqFilterType } from "../lib/types";
-import { hasNestableRun } from "../lib/nested-crossovers";
+import { hasNestableRun, isNestedCrossoverMode, type NestedCrossoverMode } from "../lib/nested-crossovers";
 import NumberInput from "./NumberInput";
 import { cloneFilterConfig, complementPartnerOk, measurementKey, F_MIN_WORK, F_MAX_WORK } from "../lib/types";
 import {
@@ -23,8 +23,8 @@ import {
   exportSampleRate,
   exportTaps,
   exportHybridPhase,
-  nestedCrossovers, preRingPeakSpl,
-  setNestedCrossovers,
+  nestedCrossovers, nestedCrossoversMode, preRingPeakSpl,
+  setNestedCrossovers, setNestedCrossoversMode,
   selectedPeqIdx,
   setSelectedPeqIdx,
   addPeqBand,
@@ -629,16 +629,42 @@ interface FilterBlockProps {
   onLinkedHpChange?: (c: FilterConfig) => void;
 }
 
-const NESTED_TITLE = () => L("Вложенные кроссоверы: разветвление от центрального раздела. "
-  + "Полоса получает ещё и ФНЧ/ФВЧ соседних разделов и не пролезает в полосу через одну, сумма остаётся ровной. "
+const NESTED_TITLE = () => L("Вложенные кроссоверы: бинарное дерево связанных разделов. "
+  + "Полоса получает ещё и ФНЧ/ФВЧ других разделов и не пролезает за соседнюю полосу, а сумма Σ остаётся тождественно ровной. "
   + "На весь проект.",
-  "Nested crossovers: branching from the centre crossover. "
-  + "A band also gets the LP/HP of neighbouring crossovers and does not leak into the band beyond, the sum stays flat. "
+  "Nested crossovers: binary tree of linked crossovers. "
+  + "A band also gets the LP/HP of other crossovers and does not leak past its neighbour, while the Σ sum stays identically flat. "
   + "Project-wide.");
 const NESTED_NEEDS = () => L("Нужна цепочка минимум из двух связанных разделов с Lin-φ, тип Linkwitz-Riley (от 12 дБ/окт) или Gaussian. "
   + "Butterworth, Bessel, «Произвольный Q» и «1 − H» не складываются в единицу как произведение.",
   "Needs a chain of at least two linked Lin-φ crossovers, Linkwitz-Riley (12 dB/oct and up) or Gaussian. "
   + "Butterworth, Bessel, “Custom Q” and “1 − H” do not multiply to unity.");
+
+function nestedModeDescription(mode: NestedCrossoverMode): string {
+  switch (mode) {
+    case "low_first":
+      return L(
+        "Снизу вверх: каждый нижний ФВЧ добавляется ко всем полосам выше него (защищает СЧ и ВЧ от НЧ-хода). Сумма Σ ≡ 1.",
+        "Bottom-up: every lower HP is added to all bands above it (protects midrange and HF drivers from LF excursion). Sum Σ ≡ 1.",
+      );
+    case "high_first":
+      return L(
+        "Сверху вниз: каждый верхний ФНЧ добавляется ко всем полосам ниже него (подрезает верхний хвост НЧ и мидбаса). Сумма Σ ≡ 1.",
+        "Top-down: every upper LP is added to all bands below it (trims upper leakage of LF and midbass bands). Sum Σ ≡ 1.",
+      );
+    case "edges":
+      return L(
+        "От краёв к центру: чередует нижний ФВЧ и верхний ФНЧ, подрезая средние полосы с обеих сторон. Сумма Σ ≡ 1.",
+        "From edges inward: alternates lowest HP and highest LP, trimming middle bands on both sides. Sum Σ ≡ 1.",
+      );
+    case "center":
+    default:
+      return L(
+        "От центра: сбалансированное дерево от среднего раздела к краям. Сумма Σ ≡ 1.",
+        "From centre: balanced tree branching from the middle crossover outward. Sum Σ ≡ 1.",
+      );
+  }
+}
 
 export function NestedCrossoversToggle(props: { showWarning?: boolean; compact?: boolean }) {
   const locked = () => !nestedCrossovers() && !hasNestableRun(appState.bands);
@@ -646,7 +672,7 @@ export function NestedCrossoversToggle(props: { showWarning?: boolean; compact?:
   const title = () => {
     if (locked()) return `${NESTED_TITLE()} ${NESTED_NEEDS()}`;
     if (inactive()) return `${L("Не действует.", "Inactive.")} ${NESTED_NEEDS()}`;
-    return NESTED_TITLE();
+    return `${NESTED_TITLE()} ${nestedModeDescription(nestedCrossoversMode())}`;
   };
   const toggle = () => { if (!locked()) setNestedCrossovers(!nestedCrossovers()); };
 
@@ -665,8 +691,25 @@ export function NestedCrossoversToggle(props: { showWarning?: boolean; compact?:
         onClick={toggle}
       >
         <span class={`fb-check-box ${nestedCrossovers() ? "checked" : ""}`} />
-        <span class="fb-check-label">{props.compact ? L("Вложенные", "Nested") : L("Вложенные разделы (проект)", "Nested crossovers (project)")}</span>
+        <span class="fb-check-label">{props.compact ? L("Вложенные", "Nested") : L("Вложенные разделы", "Nested crossovers")}</span>
       </span>
+      <select
+        class="nested-xo-mode-select"
+        value={nestedCrossoversMode()}
+        disabled={locked()}
+        style={{ opacity: locked() ? 0.45 : nestedCrossovers() && !inactive() ? 1 : 0.65 }}
+        aria-label={L("Направление дерева вложенных разделов", "Nested crossovers tree direction")}
+        title={nestedModeDescription(nestedCrossoversMode())}
+        onChange={(e) => {
+          const val = e.currentTarget.value;
+          if (isNestedCrossoverMode(val)) setNestedCrossoversMode(val);
+        }}
+      >
+        <option value="center">{props.compact ? L("Центр", "Centre") : L("От центра", "From centre")}</option>
+        <option value="low_first">{props.compact ? L("Снизу ↑", "Low ↑") : L("Снизу вверх (ФВЧ)", "Bottom-up (HP)")}</option>
+        <option value="high_first">{props.compact ? L("Сверху ↓", "High ↓") : L("Сверху вниз (ФНЧ)", "Top-down (LP)")}</option>
+        <option value="edges">{props.compact ? L("Края ↔", "Edges ↔") : L("От краёв", "From edges")}</option>
+      </select>
       <Show when={props.showWarning && inactive()}>
         <span class="fb-ring nested-xo-inline-warn" title={`${L("Не действует.", "Inactive.")} ${NESTED_NEEDS()}`}>
           <span class="warn">{L("Не действует.", "Inactive.")} {NESTED_NEEDS()}</span>

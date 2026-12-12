@@ -1,9 +1,18 @@
 /**
- * b141.134: nested crossovers. Any binary tree of pairs that sum to 1 sums to
- * exactly 1 itself, so a band may also carry the LPs/HPs of other crossovers
- * and stop leaking past its neighbour. The tree branches from the centre, the
- * way a two-way split nests: 70/220/800/2500 Hz gives L70·L220·L800,
- * H70·L220·L800, H220·L800, H800·L2500, H800·H2500.
+ * b141.134 / b142.1: nested crossovers. Any binary tree of pairs that sum to 1
+ * sums to exactly 1 itself, so a band may also carry the LPs/HPs of other
+ * crossovers and stop leaking past its neighbour. Four tree topologies are
+ * offered (`NestedCrossoverMode`):
+ *   - `center` (default): branches from the centre crossover outward — e.g.
+ *     70/220/800/2500 Hz gives L70·L220·L800, H70·L220·L800, H220·L800,
+ *     H800·L2500, H800·H2500.
+ *   - `low_first`: bottom-up cascade — every lower HP protects all bands above
+ *     it (on 95/300/1700 Hz: Band 3 gets +HP 95, Band 4 gets +HP 95, 300).
+ *   - `high_first`: top-down cascade — every upper LP trims all bands below it
+ *     (on 95/300/1700 Hz: Band 1 gets +LP 300, 1700, Band 2 gets +LP 1700).
+ *   - `edges`: peels alternating outer crossovers inward (lo, hi−1, …), trimming
+ *     middle bands on both sides (on 95/300/1700 Hz: Band 2 gets +LP 1700,
+ *     Band 3 gets +HP 95, Band 4 gets +HP 95).
  *
  * Only a linear-phase LR or Gaussian pair qualifies: other families do not sum
  * to 1, a min-phase section would turn the phase of the others. «1 − H» bands
@@ -12,6 +21,17 @@
  * Rust knows nothing of the tree: a section just multiplies in `nested`.
  */
 import { cloneFilterConfig, type FilterConfig } from "./types";
+
+export type NestedCrossoverMode = "center" | "low_first" | "high_first" | "edges";
+export const NESTED_CROSSOVER_MODES: readonly NestedCrossoverMode[] = [
+  "center",
+  "low_first",
+  "high_first",
+  "edges",
+];
+export function isNestedCrossoverMode(v: unknown): v is NestedCrossoverMode {
+  return typeof v === "string" && (NESTED_CROSSOVER_MODES as readonly string[]).includes(v);
+}
 
 interface BandCrossovers {
   linkedToNext: boolean;
@@ -60,19 +80,38 @@ function nestedCopy(f: FilterConfig): FilterConfig {
 
 /** The sections each band carries on top of its own HP and LP, highest LP
  *  and lowest HP last. Empty lists when `enabled` is off. */
-export function nestedCrossoverSections(bands: readonly BandCrossovers[], enabled: boolean): NestedSections[] {
+export function nestedCrossoverSections(
+  bands: readonly BandCrossovers[],
+  enabled: boolean,
+  mode: NestedCrossoverMode = "center",
+): NestedSections[] {
   const out: NestedSections[] = bands.map(() => ({ hp: [], lp: [] }));
   if (!enabled) return out;
   // Crossovers lo..hi−1 split bands lo..hi.
-  const split = (lo: number, hi: number) => {
+  const split = (lo: number, hi: number, depth = 0) => {
     if (lo >= hi) return;
-    const root = Math.floor((lo + hi) / 2);
+    let root: number;
+    switch (mode) {
+      case "low_first":
+        root = lo;
+        break;
+      case "high_first":
+        root = hi - 1;
+        break;
+      case "edges":
+        root = depth % 2 === 0 ? lo : hi - 1;
+        break;
+      case "center":
+      default:
+        root = Math.floor((lo + hi) / 2);
+        break;
+    }
     const lp = bands[root].target.low_pass!;
     const hp = bands[root + 1].target.high_pass!;
     for (let k = lo; k < root; k++) out[k].lp.push(nestedCopy(lp));
     for (let k = root + 2; k <= hi; k++) out[k].hp.push(nestedCopy(hp));
-    split(lo, root);
-    split(root + 1, hi);
+    split(lo, root, depth + 1);
+    split(root + 1, hi, depth + 1);
   };
   for (const [first, last] of nestableRuns(bands)) split(first, last + 1);
   for (const s of out) {

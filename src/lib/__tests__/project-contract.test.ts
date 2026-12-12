@@ -17,7 +17,7 @@ const HERE = import.meta.url;
 import {
   appState, addBand, setBandMeasurement, setBandPeqBands, setBandPeqOptimizedTarget,
   setBandTilt, setBandLowShelf, setBandHighShelf, setAlignmentDelay, addExclusionZone,
-  setBandHighPass, setBandLowPass, setNestedCrossovers, toggleBandLinked,
+  setBandHighPass, setBandLowPass, setNestedCrossovers, setNestedCrossoversMode, toggleBandLinked,
 } from "../../stores/bands";
 import { captureOptimizedTarget } from "../../stores/peq-optimize";
 import { buildProjectData } from "../project-io";
@@ -46,8 +46,9 @@ describe("project schema contract (TS → Rust)", () => {
     setAlignmentDelay(b.id, 0.00123);
     setBandPeqOptimizedTarget(b.id, captureOptimizedTarget(appState.bands.find((x) => x.id === b.id)!));
 
-    // b141.134: three linked bands with a tree — a nested section in the file.
+    // b141.134 / b142.1: three linked bands with a tree — a nested section in the file.
     setNestedCrossovers(true);
+    setNestedCrossoversMode("high_first");
     const lr = (freq_hz: number) => ({ filter_type: "LinkwitzRiley" as const, order: 1, freq_hz, shape: null, linear_phase: true, q: null });
     const tree = [addBand, addBand, addBand].map((add) => { add(); return appState.bands[appState.bands.length - 1].id; });
     setBandLowPass(tree[0], lr(200));
@@ -62,6 +63,7 @@ describe("project schema contract (TS → Rust)", () => {
     expect(appState.bands.find((x) => x.id === tree[0])!.target.low_pass!.nested?.length).toBe(1);
 
     const project = buildProjectData();
+    setNestedCrossoversMode("center");
     // Band ids are random per run — normalise so the fixture only changes
     // when the schema does.
     project.bands.forEach((pb: any, i: number) => {

@@ -55,6 +55,8 @@ pub struct ProjectFile {
     #[serde(default)]
     pub nested_crossovers: Option<bool>,
     #[serde(default)]
+    pub nested_crossovers_mode: Option<String>,
+    #[serde(default)]
     pub peq_tolerance: Option<f64>,
     #[serde(default)]
     pub peq_max_bands: Option<u32>,
