@@ -15,9 +15,10 @@ fn trim(freq: &[f64], t: &[f64], lo: f64, hi: f64, thr: f64) -> (f64, f64) {
 }
 
 #[test]
+#[ignore = "external measurement fixture required"]
 fn boosts_wide_narrow_only_for_real_cuts() {
     let p = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../test-fixtures/prering/woofer_8.txt");
-    if !p.exists() { eprintln!("skip: {} missing", p.display()); return; }
+    assert!(p.is_file(), "required external fixture missing");
     let text = std::fs::read_to_string(&p).unwrap();
     let (mut freq, mut mag) = (Vec::new(), Vec::new());
     for l in text.lines().filter(|l| l.starts_with(|c: char| c.is_ascii_digit())) {

@@ -1,7 +1,7 @@
 // b141.87: «Без отражений» — the PEQ fit on the smoothed measurement must not
 // plant narrow filters in the reflection ripple of a long-window REW export.
 // Real mid band (REW, 1/48 smoothing, 100 Hz–60 kHz) in the gitignored
-// test-fixtures/prering; skipped when missing.
+// test-fixtures/prering; ignored by default.
 use phaseforge_lib::dsp::reflection_free_smoothing;
 use phaseforge_lib::peq::{auto_peq_lma, PeqConfig};
 use phaseforge_lib::target::{self, FilterConfig, FilterType, TargetCurve};
@@ -13,9 +13,10 @@ fn lr(order: u8, f: f64) -> FilterConfig {
 }
 
 #[test]
+#[ignore = "external measurement fixture required"]
 fn smooth_fit_drops_ripple_filters_on_real_mid_band() {
     let p = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../test-fixtures/prering/mid90.txt");
-    if !p.exists() { eprintln!("skip: {} missing", p.display()); return; }
+    assert!(p.is_file(), "required external fixture missing");
     let text = std::fs::read_to_string(&p).unwrap();
     let (mut freq, mut mag) = (Vec::new(), Vec::new());
     for l in text.lines().filter(|l| l.starts_with(|c: char| c.is_ascii_digit())) {

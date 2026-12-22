@@ -3,7 +3,7 @@ import { separateHistoryEdits, historyEpoch } from "./history";
 import { createStore, reconcile, unwrap } from "solid-js/store";
 import { createSignal, batch, untrack, createRoot, createEffect, createComputed, on, type Accessor } from "solid-js";
 import type { Measurement, TargetCurve, ShelfConfig, MergeConfig, PeqBand, FirResult, WindowType, ExclusionZone, AnalysisResult, PeqOptimizedTarget, FilterConfig } from "../lib/types";
-import { MEASUREMENT_COLORS, cloneFilterConfig, withCrossoverOf, F_MIN_WORK, F_MAX_WORK } from "../lib/types";
+import { MEASUREMENT_COLORS, editedSection, cloneFilterConfig, withCrossoverOf, F_MIN_WORK, F_MAX_WORK } from "../lib/types";
 import { nestedCrossoverSections, type NestedCrossoverMode } from "../lib/nested-crossovers";
 import {
   pushHistory,
@@ -757,14 +757,22 @@ export function toggleBandInverted(bandId: string) {
 }
 
 // Связь LP текущей полосы ↔ HP следующей
-export function toggleBandLinked(bandId: string) {
+function clearComplement(left: number) {
+  if (state.bands[left]?.target.low_pass?.complementary)
+    setState("bands", left, "target", "low_pass", "complementary", false);
+  if (state.bands[left + 1]?.target.high_pass?.complementary)
+    setState("bands", left + 1, "target", "high_pass", "complementary", false);
+}
+
+export function toggleBandLinked(bandId: string, editFollows = false) {
   const idx = bandIndex(bandId);
   if (idx < 0 || idx >= state.bands.length - 1) return; // нельзя link последнюю полосу
   pushHistory("Toggle link");
   const newVal = !state.bands[idx].linkedToNext;
   setState("bands", idx, "linkedToNext", newVal);
   // При включении связи — синхронизируем LP → HP следующей (freq + type + order + linear_phase)
-  if (newVal) {
+  if (!newVal) clearComplement(idx);
+  if (newVal && !editFollows) {
     const lp = state.bands[idx].target.low_pass;
     const nextIdx = idx + 1;
     if (lp && state.bands[nextIdx].target.high_pass) {
@@ -851,7 +859,8 @@ export function setBandHighPass(bandId: string, config: import("../lib/types").F
   if (idx < 0) return;
   pushHistory("Edit crossover");
   // Deep clone to prevent shared reference with LP in SolidJS store
-  if (config) config = cloneFilterConfig(config);
+  if (config) config = editedSection(config, state.bands[idx - 1]?.linkedToNext ? state.bands[idx - 1]?.target.low_pass : null);
+  else clearComplement(idx - 1);
   // Валидация: HP freq не может быть >= LP freq (enforce 5% minimum gap)
   if (config) {
     const lpFreq = state.bands[idx].target.low_pass?.freq_hz;
@@ -894,7 +903,8 @@ export function setBandLowPass(bandId: string, config: import("../lib/types").Fi
   if (idx < 0) return;
   pushHistory("Edit crossover");
   // Deep clone to prevent shared reference with HP in SolidJS store
-  if (config) config = cloneFilterConfig(config);
+  if (config) config = editedSection(config, state.bands[idx]?.linkedToNext ? state.bands[idx + 1]?.target.high_pass : null);
+  else clearComplement(idx);
   // Валидация: LP freq не может быть <= HP freq (enforce 5% minimum gap)
   if (config) {
     const hpFreq = state.bands[idx].target.high_pass?.freq_hz;

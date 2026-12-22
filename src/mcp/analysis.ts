@@ -67,12 +67,14 @@ async function response(a: Args) {
     magnitude_db: mag,
     phase_deg: phase,
     coherent,
-    reference:
-      bs.length > 1
+    reference: (curve === "target" ? "Ideal target without PEQ or phase trims. " :
+      curve === "corrected" ? "Measurement with PEQ and enabled crossover including phase trims. " :
+      curve === "combined" ? "Target with PEQ and phase trims. " : "") +
+      (bs.length > 1
         ? "Studio normalized sum with host delay and polarity on corrected response"
         : curve === "fir"
           ? "Normalized FIR before polarity, file latency removed"
-          : "Studio band model before host delay and polarity",
+          : "Studio band model before host delay and polarity"),
     ...(a.group_delay && phase
       ? {
           group_delay_ms: computeGroupDelay(freq, unwrapDegrees(phase)).gdMs,

@@ -11,7 +11,7 @@
 //   - data-chunk size matches num_samples * bytes-per-sample
 //   - peak finite, > 0
 //
-// Skips when fixture missing.
+// Ignored by default. An explicit run requires the external fixture.
 
 use phaseforge_lib::fir::band::evaluate_on;
 use phaseforge_lib::fir::{export_wav_f64, FirConfig, PhaseMode, WindowType};
@@ -80,10 +80,10 @@ fn parse_wav_header(bytes: &[u8]) -> Option<(u32, u16, u16, u32)> {
 }
 
 #[test]
+#[ignore = "external measurement fixture required"]
 fn release_readiness_stage3_export_sweep() {
     let Some(project) = load_fixture() else {
-        eprintln!("[stage3] fixture missing — skipping");
-        return;
+        panic!("required external fixture missing");
     };
     let band = &project.bands[0];
 

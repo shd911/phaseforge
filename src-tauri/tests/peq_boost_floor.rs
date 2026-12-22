@@ -20,9 +20,10 @@ fn trim(freq: &[f64], t: &[f64], lo: f64, hi: f64, thr: f64) -> (f64, f64) {
 }
 
 #[test]
+#[ignore = "external measurement fixture required"]
 fn no_boost_under_the_crossover_stopband() {
     let p = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../test-fixtures/prering/mid_2-6.5m.txt");
-    if !p.exists() { eprintln!("skip: {} missing", p.display()); return; }
+    assert!(p.is_file(), "required external fixture missing");
     let text = std::fs::read_to_string(&p).unwrap();
     let (mut freq, mut mag) = (Vec::new(), Vec::new());
     for l in text.lines().filter(|l| l.starts_with(|c: char| c.is_ascii_digit())) {
@@ -68,10 +69,11 @@ fn no_boost_under_the_crossover_stopband() {
 /// may not lift the response outside the boost range by more than the
 /// peaking band it replaces did.
 #[test]
+#[ignore = "external measurement fixture required"]
 fn shelf_promotion_respects_the_boost_range() {
     use phaseforge_lib::peq::{peq_band_response, PeqBand, PeqFilterType};
     let p = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../test-fixtures/prering/mid90.txt");
-    if !p.exists() { eprintln!("skip: {} missing", p.display()); return; }
+    assert!(p.is_file(), "required external fixture missing");
     let text = std::fs::read_to_string(&p).unwrap();
     let (mut freq, mut mag) = (Vec::new(), Vec::new());
     for l in text.lines().filter(|l| l.starts_with(|c: char| c.is_ascii_digit())) {

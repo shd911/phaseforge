@@ -190,7 +190,10 @@ it("uses registry, confirmed source XML and stored sweep to build an offline pac
     if(cmd==="hqp_agent"&&!installed++){
       return {name:"Player",user:"user",token:secret};
     }
-    if(cmd==="project_files")return {relative:"plan/source.xml",sha256,file_id,bytes:xml.length};
+    if(cmd==="project_files"){
+      const info={relative:"plan/source.xml",sha256,file_id,bytes:xml.length};
+      return args.fileId?info:{files:[info],unavailable:[]};
+    }
     if(cmd==="project_text")return xml;
     if(cmd==="store_hqp_source"){expect(args.xml).toBe(xml);return {sha:sha256}}
     if(cmd==="measurement_asset"&&args.kind==="source")return {xml,sha:sha256,name:"source.xml"};
@@ -201,6 +204,9 @@ it("uses registry, confirmed source XML and stored sweep to build an offline pac
     expect((await call("hqp_registry")).players).toEqual(["fixture"]);
     await write("hqp_mac_check");await write("hqp_agent_install");expect(installed).toBe(2);
     await write("hqp_sweep_import",{sweep:"R"});
+    expect((await call("project_files")).files[0].file_id).toEqual(file_id);
+    expect((await call("project_file_info",{file_id})).sha256).toEqual(sha256);
+    expect((await call("hqp_source_preview",{file_id,sha256,outputs:2})).sha).toBe(sha256);
     expect((await write("hqp_source_import",{file_id,sha256,outputs:2})).sha).toBe(sha256);
     await write("hqp_routing_apply",{routing:draft()});
     B.setIsDirty(false);

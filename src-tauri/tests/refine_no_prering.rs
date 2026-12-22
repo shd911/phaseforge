@@ -6,7 +6,7 @@
 // symmetric copy — on a real woofer band (LR2 @ 250 Hz linear, +6 dB @ 23 Hz,
 // 352.8 kHz / 256K) 25–35 Hz energy at −50 dB 10–200 ms ahead of the peak,
 // vs −97 dB with no refinement at all. The real project lives in the
-// gitignored test-fixtures/prering and is skipped when missing.
+// gitignored test-fixtures/prering and is ignored by default.
 use phaseforge_lib::fir::band::{generate_band_fir, BandFirSettings};
 use phaseforge_lib::fir::WindowType;
 use phaseforge_lib::peq::PeqBand;
@@ -79,9 +79,10 @@ fn refinement_adds_no_pre_ring_mixed_phase() {
 }
 
 #[test]
+#[ignore = "external measurement fixture required"]
 fn refinement_adds_no_pre_ring_real_woofer() {
     let p = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../test-fixtures/prering/3way_bd25.pfproj");
-    if !p.exists() { eprintln!("skip: {} missing", p.display()); return; }
+    assert!(p.is_file(), "required external fixture missing");
     let proj: ProjectFile = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
     let band = &proj.bands[0];
     assert_refine_is_causal(&band.target, &band.peq_bands, proj.export_taps as usize,

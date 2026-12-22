@@ -95,9 +95,10 @@ const MAX_LEFT: [f64; 2] = [3.0, 3.5];
 /// the PEQ used to RAISE it to +5.0…+5.5 dB (a wide +6 dB filling the dip in
 /// front of it, a wide −6 dB cut on the peak itself).
 #[test]
+#[ignore = "external measurement fixture required"]
 fn real_sub_breakup_is_not_raised() {
     let p = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../test-fixtures/prering/sub_10x4.txt");
-    if !p.exists() { eprintln!("skip: {} missing", p.display()); return; }
+    assert!(p.is_file(), "required external fixture missing");
     let text = std::fs::read_to_string(&p).unwrap();
     let (mut freq, mut mag) = (Vec::new(), Vec::new());
     for l in text.lines().filter(|l| l.starts_with(|c: char| c.is_ascii_digit())) {

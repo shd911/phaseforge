@@ -10,7 +10,7 @@
 // MUST go through Cepstral (LR1 lin in B1, LR1/LR2 lin in B2/3);
 // the pure-min-phase Iir route is exercised by B0 only.
 //
-// Skips when fixture missing.
+// Ignored by default. An explicit run requires the external fixture.
 
 use phaseforge_lib::fir::band::evaluate_on;
 use phaseforge_lib::fir::{FirConfig, PhaseMode, WindowType};
@@ -66,13 +66,10 @@ fn all_windows() -> Vec<(&'static str, WindowType)> {
 }
 
 #[test]
+#[ignore = "external measurement fixture required"]
 fn release_readiness_stage2_pipeline_matrix() {
     let Some(project) = load_fixture() else {
-        eprintln!(
-            "[stage2] fixture missing — skipping ({})",
-            fixture_root().display()
-        );
-        return;
+        panic!("required external fixture missing");
     };
 
     let freq = log_freq_grid(256, 22.0, 22_000.0); // smaller for matrix speed
@@ -223,13 +220,13 @@ fn release_readiness_stage2_pipeline_matrix() {
 /// flags `linear_phase_main` and `subsonic_cutoff_hz`. The per-filter
 /// `linear_phase` flag is orthogonal to routing — verified here.
 #[test]
+#[ignore = "external measurement fixture required"]
 fn release_readiness_stage2_routing_invariants() {
     use phaseforge_lib::fir::{route_for, Route};
     use phaseforge_lib::target::FilterType;
 
     let Some(project) = load_fixture() else {
-        eprintln!("[stage2/routing] fixture missing — skipping");
-        return;
+        panic!("required external fixture missing");
     };
     let sample_rate = project.export_sample_rate as f64;
 

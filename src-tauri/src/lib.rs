@@ -545,7 +545,7 @@ pub fn run() {
             .init();
     }
 
-    info!("PhaseForge Studio b156 starting...");
+    info!("PhaseForge Studio b174 starting...");
     info!("log file: {}", applog::log_path().map(|p| p.display().to_string()).unwrap_or_else(|| "—".into()));
 
     let builder = tauri::Builder::default();

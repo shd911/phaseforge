@@ -7,8 +7,7 @@
 // with non-zero peak. Dumps full diagnostic to
 // target/release_report_stage1.json for human review.
 //
-// Skips cleanly when the fixture is missing (24MB, gitignored) so
-// clean checkouts / CI still pass.
+// Ignored by default. An explicit run requires the external fixture.
 
 use phaseforge_lib::fir::band::evaluate_on;
 use phaseforge_lib::fir::{route_for, FirConfig, PhaseMode, Route, WindowType};
@@ -102,13 +101,10 @@ fn route_label(
 }
 
 #[test]
+#[ignore = "external measurement fixture required"]
 fn release_readiness_stage1_4way_real_project() {
     let Some(project) = load_fixture() else {
-        eprintln!(
-            "[stage1] fixture missing — skipping ({})",
-            fixture_root().display()
-        );
-        return;
+        panic!("required external fixture missing");
     };
 
     assert_eq!(project.bands.len(), 4, "expected 4-way project");

@@ -2163,7 +2163,7 @@
   },
   {
     "name": "response",
-    "description": "Frequency response of one band (including FIR) or normalized sum of selected bands. Can request exact Hz, or a logarithmic grid. Phase degrees, group delay ms.",
+    "description": "Frequency response of one band (including FIR) or normalized sum of selected bands. Can request exact Hz, or a logarithmic grid. Phase degrees, group delay ms. Target is ideal (no PEQ or phase trims). Corrected uses measurement, PEQ and enabled crossover including phase trims.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -2299,7 +2299,7 @@
   },
   {
     "name": "impulse",
-    "description": "Read a page of normalized modeled impulse and step response for a band or sum. Time in ms. Start at peak with relative_to_peak.",
+    "description": "Read a page of normalized modeled impulse and step response for a band or sum. Time in ms. Start at peak with relative_to_peak. Target is ideal (no PEQ or phase trims). Corrected uses measurement, PEQ and enabled crossover including phase trims.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -3698,6 +3698,11 @@
               "target_enabled": {
                 "type": "boolean"
               },
+              "preset": {
+                "type": "string",
+                "enum": ["flat", "harman", "bk", "x-curve"],
+                "description": "Studio tilt and shelves preset. Cannot combine with manual tilt or shelves."
+              },
               "tilt_db_oct": {
                 "type": "number",
                 "minimum": -6,
@@ -3988,7 +3993,7 @@
   },
   {
     "name": "crossover_edit",
-    "description": "Edit one HP or LP. Linked pairs propagate to adjacent bands. linked refers to this edge. Gaussian uses shape M, Custom uses Q. Set remove to clear a section.",
+    "description": "Edit one HP or LP. Linked pairs propagate to adjacent bands. linked refers to this edge. Gaussian uses shape M, Custom uses Q. Set remove to clear a section. complementary=true adopts the linked Custom partner (Q ≤ 0.708) and enables linear phase. Explicit filter_type selects a normal filter unless complementary=true.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -4009,6 +4014,10 @@
             "hp",
             "lp"
           ]
+        },
+        "complementary": {
+          "type": "boolean",
+          "description": "1 − H of linked Custom Q. False restores regular section."
         },
         "linked": {
           "type": "boolean"

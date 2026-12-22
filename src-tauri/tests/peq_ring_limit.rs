@@ -28,7 +28,7 @@ const Q_MIN: f64 = 0.5;
 /// returned filters, or None when the fixture is missing.
 fn longest_ring(range_lo: f64, sr: f64, taps: f64, hybrid: bool, limited: bool) -> Option<(f64, f64)> {
     let p = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../test-fixtures/prering/sub_10x4.txt");
-    if !p.exists() { eprintln!("skip: {} missing", p.display()); return None; }
+    assert!(p.is_file(), "required external fixture missing");
     let text = std::fs::read_to_string(&p).unwrap();
     let (mut freq, mut mag) = (Vec::new(), Vec::new());
     for l in text.lines().filter(|l| l.starts_with(|c: char| c.is_ascii_digit())) {
@@ -83,6 +83,7 @@ fn longest_ring(range_lo: f64, sr: f64, taps: f64, hybrid: bool, limited: bool) 
 }
 
 #[test]
+#[ignore = "external measurement fixture required"]
 fn optimizer_filters_ring_within_half_the_file() {
     let Some((before, _)) = longest_ring(24.0, 176_400.0, 131_072.0, true, false) else { return };
     let (after, half) = longest_ring(24.0, 176_400.0, 131_072.0, true, true).unwrap();
@@ -93,6 +94,7 @@ fn optimizer_filters_ring_within_half_the_file() {
 /// b141.101: the production auto-range from 20 Hz, hybrid at 176.4 kHz and
 /// standard at 48 kHz / 4096 taps.
 #[test]
+#[ignore = "external measurement fixture required"]
 fn ring_limit_holds_from_20_hz() {
     for (sr, taps, hybrid) in [(176_400.0, 131_072.0, true), (48_000.0, 4096.0, false), (48_000.0, 4096.0, true)] {
         let Some((after, half)) = longest_ring(20.0, sr, taps, hybrid, true) else { return };

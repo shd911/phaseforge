@@ -1,0 +1,19 @@
+"""Require successful responses through the chosen transport for the whole Studio catalog."""
+import json
+from pathlib import Path
+import sys
+
+tools = json.loads((Path(__file__).resolve().parents[2] / "src/mcp/tools.json").read_text())
+expected = {tool["name"] for tool in tools}
+seen = set()
+disk = 0
+for line in Path(sys.argv[1]).read_text().splitlines():
+    if "PF_CASE [" in line:
+        name, status, *_ = json.JSONDecoder().raw_decode(line.split("PF_CASE ", 1)[1])[0]
+        if status == "ok":
+            seen.add(name)
+    if "PF_DISK export_fir_wav" in line:
+        disk += 1
+if seen != expected or disk < 3:
+    raise SystemExit(f"Missing {sorted(expected - seen)}, unexpected {sorted(seen - expected)}, WAV {disk}")
+print(f"{len(seen)} commands verified, {disk} WAVs")

@@ -71,12 +71,12 @@ const catLabel = (cat: SumCat): string => ({
 }[cat]);
 
 const catTitle = (cat: SumCat): string => ({
-  target: L("Целевая кривая полосы с её фильтрами раздела. Клик — показать/скрыть у всех полос.",
-    "The band's target curve with its crossover filters. Click — show/hide for every band."),
+  target: L("Идеальная цель с разделами, без PEQ и фазовых поправок. Клик — показать/скрыть у всех полос.",
+    "Ideal crossover target without PEQ or phase trims. Click — show/hide for every band."),
   measurement: L("Замер как есть, без коррекции. Клик — показать/скрыть у всех полос.",
     "The measurement as is, uncorrected. Click — show/hide for every band."),
-  corrected: L("Замер + PEQ + фильтры раздела — расчётный результат коррекции. Клик — показать/скрыть у всех полос.",
-    "Measurement + PEQ + crossover filters — the computed result of the correction. Click — show/hide for every band."),
+  corrected: L("Замер + PEQ + фильтры раздела с фазовыми поправками — расчётный результат коррекции. Клик — показать/скрыть у всех полос.",
+    "Measurement + PEQ + crossover filters with phase trims — the computed result of the correction. Click — show/hide for every band."),
   corrfir: L("Замер, пропущенный через экспортируемый FIR-файл: то, что реально сыграет конвольвер. Клик — показать/скрыть у всех полос.",
     "The measurement through the exported FIR file: what the convolver will actually play. Click — show/hide for every band."),
 }[cat]);

@@ -56,9 +56,8 @@ describe("Linkwitz transform (b141.107)", () => {
     expect(r).toBeLessThan(0.6 * edge);
   });
 
-  it("defaults on the real wall 10x4 sub land at its −3 dB point", () => {
-    const p = new URL("../../../test-fixtures/prering/sub_10x4.txt", HERE);
-    if (!fs.existsSync(p)) return;
+  const p = new URL("../../../test-fixtures/prering/sub_10x4.txt", HERE);
+  it.skipIf(!fs.existsSync(p))("defaults on the real wall 10x4 sub land at its −3 dB point", () => {
     const rows = fs.readFileSync(p, "utf8").split("\n").filter((l: string) => /^\d/.test(l))
       .map((l: string) => l.trim().split(/\s+/).map(Number));
     const d = linkwitzDefaults(rows.map((r: number[]) => r[0]), rows.map((r: number[]) => r[1]), 130);

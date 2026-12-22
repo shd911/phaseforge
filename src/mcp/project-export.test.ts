@@ -60,14 +60,36 @@ it.skipIf(!(globalThis as any).process.env.PF_TEST_DISK)("persists a native proj
     const band_id=(await call("project_get")).bands[0].id;
     await edit("settings_edit",{sample_rate:48000});
     await edit("bands_edit",{edits:[{band_id,delay_ms:1.25}]});
+    const ids=(await call("project_get")).bands.map((x:any)=>x.id);
+    const hp=(args:object)=>edit("crossover_edit",{band_id:ids[2],side:"hp",...args});
+    await edit("crossover_edit",{band_id:ids[1],side:"lp",filter_type:"Custom",q:.707,order:4,freq_hz:1000,linear_phase:true});
+    await hp({linked:true,complementary:true});
+    const target=async()=> (await call("response",{band_ids:[ids[2]],curve:"target",frequencies_hz:[500,1000,8000]})).magnitude_db;
+    for (const [filter_type,db] of [["Bessel",-13.41],["Butterworth",-24.10]] as const){
+      await hp({filter_type});
+      const [low,mid,high]=await target();
+      expect(low-high).toBeCloseTo(db,1);
+      expect(mid-high).toBeCloseTo(-3.01,1);
+      if(filter_type==="Bessel"){
+        await hp({filter_type:"Custom",q:.707});
+        await hp({complementary:true});
+      }
+    }
     await edit("project_save");
     const {recent_id}=(await call("project_recent")).recent[0];
     expect((await edit("project_open",{recent_id})).bands[0]).toMatchObject({id:band_id,delay_ms:1.25});
+    expect((await call("fir_read",{band_id:ids[2],limit:16})).samples).toHaveLength(16);
+    expect((await call("ring_report",{band_id:ids[2]})).hp).toBeTruthy();
+    expect((await call("impulse",{band_ids:[ids[2]],curve:"target",limit:16})).impulse).toHaveLength(16);
     const view=await call("export_review");
     expect(view.rows).toHaveLength(3);
     const saved=await edit("export_wav");
     expect((await edit("export_target_txt",{band_id})).points).toBe(512);
     expect(disk.digests).toHaveLength(3);
+    const [low,mid,high]=disk.spectra[2];
+    console.log("Butterworth 4 WAV relative dB",low-high,mid-high);
+    expect(Math.abs(low-high+24.10)).toBeLessThan(.2);
+    expect(Math.abs(mid-high+3.01)).toBeLessThan(.2);
     expect(saved.summary.rows.map((r:any)=>r.verified_sha256)).toEqual(disk.digests);
     expect(new Set(disk.digests).size).toBe(3);
     const geometry={side:"R",in_wall:true,datum:{row:0,floor_mm:1200},mic:mic_mm,
@@ -123,6 +145,8 @@ it("creates a sibling, edits, saves, reviews and verifies export through the com
   await edit("project_create",{name:"test",band_count:3,route:"direct",labels:["LF","MF","HF"]});
   const project=await command("project_get");
   expect(project.bands.length).toBe(3);
+  expect((await command("studio_events")).events).toBeInstanceOf(Array);
+  expect((await command("editor_get")).drafts).toBeDefined();
   await edit("guide_step",{step:5});
   expect((await command("guide_get")).guide.step).toBe(5);
   await edit("guide_close");
@@ -210,4 +234,5 @@ it("creates a sibling, edits, saves, reviews and verifies export through the com
   vi.mocked(open).mockResolvedValueOnce("/tmp/fixtures/test.txt");
   const imported=await edit("measurement_import",{band_id:fresh.bands[0].id});
   expect(imported.bands[0].name).toContain("imported");
+  expect((await command("measurement_analyze",{band_id:fresh.bands[0].id})).analysis.timestamp).toBe(1);
 });

@@ -3,6 +3,7 @@ import * as B from "../stores/bands";
 import * as H from "../stores/history";
 import * as P from "../stores/peq-optimize";
 import * as U from "../stores/studio";
+import { complementPartnerOk, sectionTypeDefaults } from "../lib/types";
 import type { FilterConfig, PeqBand, ExclusionZone } from "../lib/types";
 import { band, bands, selected, settings } from "./model";
 import { edgeKey } from "../lib/phase-preview";
@@ -21,6 +22,7 @@ function editBands(edits: Args[]) {
   selected(edits.map((e) => e.band_id));
   for (const e of edits) {
     guard(Object.keys(e).length > 1, "Empty band edit");
+    if (e.preset) guard(!["tilt_db_oct","low_shelf","high_shelf"].some(k=>k in e), "Choose preset or manual tilt and shelves");
     if (e.smoothing) guard(band(e.band_id).settings, "Band needs a measurement");
     if (e.low_shelf) hz(e.low_shelf.freq_hz);
     if (e.high_shelf) hz(e.high_shelf.freq_hz);
@@ -29,6 +31,7 @@ function editBands(edits: Args[]) {
     for (const e of edits) {
       const b = band(e.band_id),
         id = b.id;
+      if (e.preset) B.setBandPreset(id, e.preset);
       if (e.name) B.renameBand(id, e.name.trim());
       if (e.level_db !== undefined) B.setBandReferenceLevel(id, e.level_db);
       if (e.delay_ms !== undefined) B.setAlignmentDelay(id, e.delay_ms / 1000);
@@ -58,20 +61,31 @@ function crossover(a: Args) {
         !a.linked,
       "Removal cannot include filter edits",
     );
-  const freq = a.freq_hz ?? current?.freq_hz;
-  const type = a.filter_type ?? current?.filter_type ?? "Gaussian";
+  const partner = hp ? left?.target.low_pass : right?.target.high_pass;
+  const mirror = a.complementary === true ? partner : null;
+  if (a.complementary === true) {
+    guard(link && mirror && complementPartnerOk(mirror), "1 − H needs a linked Custom Q partner ≤ 0.708");
+    guard((a.filter_type ?? "Custom") === "Custom" && a.linear_phase !== false &&
+      (a.q ?? mirror.q ?? 0.707) === (mirror.q ?? 0.707) &&
+      (a.order ?? mirror.order) === mirror.order && (a.freq_hz ?? mirror.freq_hz) === mirror.freq_hz,
+      "1 − H must match partner frequency, order and Q and use linear phase");
+  }
+  const freq = a.freq_hz ?? mirror?.freq_hz ?? current?.freq_hz;
+  const type = a.filter_type ?? mirror?.filter_type ?? current?.filter_type ?? "Butterworth";
+  const defaults = sectionTypeDefaults(type, hp, current);
   const config: FilterConfig | null = a.remove
     ? null
     : {
         filter_type: type,
-        order: a.order ?? current?.order ?? 2,
+        order: a.order ?? mirror?.order ?? current?.order ?? 2,
         freq_hz: freq,
-        shape: type === "Gaussian" ? (a.shape ?? current?.shape ?? 1.4) : null,
-        q: type === "Custom" ? (a.q ?? current?.q ?? 0.707) : null,
-        linear_phase: a.linear_phase ?? current?.linear_phase ?? true,
+        shape: type === "Gaussian" ? (a.shape ?? defaults.shape) : null,
+        q: type === "Custom" ? (a.q ?? (mirror ? mirror.q : current?.q) ?? 0.707) : null,
+        linear_phase: mirror ? true : a.linear_phase ?? current?.linear_phase ?? false,
         subsonic_protect:
-          hp && type === "Gaussian" && (a.subsonic_protect ?? current?.subsonic_protect ?? false),
-        complementary: current?.complementary ?? false,
+          hp && type === "Gaussian" ? (a.subsonic_protect ??
+            (current?.filter_type === type ? current?.subsonic_protect : defaults.subsonic_protect)) : null,
+        complementary: a.complementary ?? (a.filter_type === undefined && !!current?.complementary),
       };
   if (config) {
     hz(freq);
@@ -90,7 +104,7 @@ function crossover(a: Args) {
       );
   }
   group("Crossover", () => {
-    if (adjacent && !!left.linkedToNext !== !!(config && link)) B.toggleBandLinked(left.id);
+    if (adjacent && !!left.linkedToNext !== !!(config && link)) B.toggleBandLinked(left.id, true);
     (hp ? B.setBandHighPass : B.setBandLowPass)(b.id, config);
   });
 }

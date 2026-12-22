@@ -5,8 +5,7 @@
 //! freq 2000 Hz, 65536 taps, centering=middle, hann window, Float64 mono.
 //!
 //! Reference files in `test-fixtures/rephase/{sr}.wav` (gitignored).
-//! Tests skip cleanly when files are missing so CI / clean checkouts
-//! still pass.
+//! Run explicitly with --ignored. Missing files fail an explicit run.
 
 use std::path::PathBuf;
 
@@ -140,8 +139,7 @@ fn rephase_compare(sr: u32) {
         // Try one level up (CARGO_MANIFEST_DIR includes /src-tauri).
         let alt = PathBuf::from(format!("../test-fixtures/rephase/{}.wav", sr));
         if !alt.exists() {
-            eprintln!("[SKIP] sr={}: {} not found, skipping", sr, path.display());
-            return;
+            panic!("required external fixture missing");
         }
     }
     let resolved = if path.exists() {
@@ -199,13 +197,17 @@ fn rephase_compare(sr: u32) {
 }
 
 #[test]
+#[ignore = "external measurement fixture required"]
 fn rephase_match_hp_lr8_2000_sr_44100() { rephase_compare(44_100); }
 
 #[test]
+#[ignore = "external measurement fixture required"]
 fn rephase_match_hp_lr8_2000_sr_48000() { rephase_compare(48_000); }
 
 #[test]
+#[ignore = "external measurement fixture required"]
 fn rephase_match_hp_lr8_2000_sr_88200() { rephase_compare(88_200); }
 
 #[test]
+#[ignore = "external measurement fixture required"]
 fn rephase_match_hp_lr8_2000_sr_176400() { rephase_compare(176_400); }

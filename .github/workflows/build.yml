@@ -13,11 +13,15 @@ permissions:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v5
 
       - name: Install Linux system dependencies
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y \
@@ -38,21 +42,46 @@ jobs:
           components: clippy
 
       - name: Install frontend dependencies
-        run: npm install
+        run: npm ci
 
       - name: Rust clippy (warnings)
         working-directory: src-tauri
-        run: cargo clippy 2>&1 | tee /dev/stderr | grep -c "^warning" || true
+        run: cargo clippy --locked -- -D clippy::correctness
 
       - name: Rust tests
         working-directory: src-tauri
-        run: cargo test
+        run: cargo test --locked
 
       - name: Frontend typecheck
         run: npx tsc --noEmit
 
       - name: Frontend tests
         run: npx vitest run
+
+      - uses: actions/setup-python@v5
+        if: runner.os == 'macOS'
+        with:
+          python-version: '3.12'
+
+      - name: Studio isolated disk, API, MCP and simulated player
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd src-tauri
+          cargo build --locked --release
+          PF_TEST_DISK="$(cargo test --locked --lib --no-run --message-format=json | python3 -c 'import json,sys; [binary]=[v["executable"] for v in map(json.loads,sys.stdin) if v.get("executable") and v["target"]["name"]=="phaseforge_lib"];print(binary)')"
+          test -x "$PF_TEST_DISK"
+          export PF_TEST_DISK
+          STUDIO_MATRIX_FIXTURE=1 cargo test --locked --lib offline_bundle_and_project_roundtrip -- --nocapture | tee "$RUNNER_TEMP/matrix.log"
+          fixture="$(sed -n 's/^agent fixture //p' "$RUNNER_TEMP/matrix.log")"
+          test -f "$fixture/fixture.json"
+          python3 tests/hqp_agent_fixture.py "$fixture"
+          cd ..
+          for mode in api mcp; do
+            PF_TEST_STDIO="$mode" npx --no-install vitest run src/mcp --reporter=verbose --silent=false | tee "$RUNNER_TEMP/$mode.log"
+            python3 src-tauri/tests/check_catalog.py "$RUNNER_TEMP/$mode.log"
+          done
 
   build-windows:
     needs: [test]
@@ -67,7 +96,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
 
       - name: Install frontend dependencies
-        run: npm install
+        run: npm ci
 
       - name: Build Tauri app
         run: npx tauri build
@@ -93,7 +122,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
 
       - name: Install frontend dependencies
-        run: npm install
+        run: npm ci
 
       - name: Build Tauri app
         run: npx tauri build

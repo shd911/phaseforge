@@ -57,6 +57,12 @@ fn disk_round_trip() {
                     export = Some(mcp::local::mcp_export_dir(dir.display().to_string()).unwrap());
                     json!(export)
                 }
+                "compute_impulse" => json!(compute_impulse(
+                    arg(args, "freq"), arg(args, "magnitude"), arg(args, "phase"), arg(args,"sampleRate")
+                ).await.unwrap()),
+                "compute_section_ring" => json!(compute_section_ring(
+                    arg(args, "config"), arg(args, "isLowPass"), arg(args, "sampleRate")
+                ).await.unwrap()),
                 "evaluate_target" => json!(evaluate_target(arg(args, "target"), arg(args, "freq"))
                     .await
                     .unwrap()),
@@ -94,13 +100,13 @@ fn disk_round_trip() {
                 .unwrap()),
                 "evaluate_target_standalone" => {
                     assert_eq!(args["nPoints"], 512);
-                    assert_eq!(args["fMin"], 10);
-                    assert_eq!(args["fMax"], 24000);
+                    let range = (arg::<u32>(args,"fMin"), arg::<u32>(args,"fMax"));
+                    assert!(matches!(range, (10, 24000) | (5, 40000)));
                     json!(evaluate_target_standalone(
                         serde_json::from_value(args["target"].clone()).unwrap(),
                         Some(512),
-                        Some(10.0),
-                        Some(24000.0)
+                        Some(range.0 as f64),
+                        Some(range.1 as f64)
                     )
                     .await
                     .unwrap())

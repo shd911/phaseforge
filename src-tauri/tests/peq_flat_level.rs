@@ -32,7 +32,7 @@ fn median(v: &mut Vec<f64>) -> f64 {
 
 fn load(name: &str) -> Option<(Vec<f64>, Vec<f64>)> {
     let p = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../test-fixtures/prering").join(name);
-    if !p.exists() { eprintln!("skip: {} missing", p.display()); return None; }
+    assert!(p.is_file(), "required external fixture missing");
     let text = std::fs::read_to_string(&p).unwrap();
     let (mut freq, mut mag) = (Vec::new(), Vec::new());
     for l in text.lines().filter(|l| l.starts_with(|c: char| c.is_ascii_digit())) {
@@ -107,6 +107,7 @@ fn reflection_free_keeps_room_modes() {
 /// passband must stay within 1.8 dB of its median, and the filters must not
 /// shift the passband as a whole.
 #[test]
+#[ignore = "external measurement fixture required"]
 fn wall_sub_band_fits_the_passband_not_the_room() {
     let Some((freq, mag)) = load("sub_10x4.txt") else { return };
     let (bands, range) = optimize(&freq, &mag, 24.0);
@@ -135,6 +136,7 @@ fn wall_sub_band_fits_the_passband_not_the_room() {
 /// `measurementWithTransforms`) plus the transform, so it no longer boosts
 /// the sweep edge at 24 Hz (+4.5 dB Q 1.9, 215 ms) and cancels it at 30 Hz.
 #[test]
+#[ignore = "external measurement fixture required"]
 fn wall_sub_band_with_a_linkwitz_transform() {
     use phaseforge_lib::peq::{peq_band_response, PeqFilterType};
     let Some((freq, mag)) = load("sub_10x4.txt") else { return };

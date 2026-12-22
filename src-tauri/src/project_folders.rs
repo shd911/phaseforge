@@ -245,12 +245,56 @@ pub fn save_output_plan(project_path: String, plan: OutputPlan) -> Result<(), St
     let path = plan_path(&project_path)?;
     validate_write_target(&path.to_string_lossy())?;
     let bytes = serde_json::to_vec_pretty(&plan).map_err(|e| e.to_string())?;
-    let mut file = fs::OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .open(&path)
-        .map_err(|e| e.to_string())?;
-    file.write_all(&bytes).map_err(|e| e.to_string())
+    publish_plan(&path, |file| file.write_all(&bytes))
+}
+
+#[cfg(target_os = "macos")]
+fn install_plan(tmp: &Path, path: &Path) -> std::io::Result<()> {
+    use std::{ffi::CString, os::unix::ffi::OsStrExt};
+    let from = CString::new(tmp.as_os_str().as_bytes())?;
+    let to = CString::new(path.as_os_str().as_bytes())?;
+    // SAFETY: both NUL-terminated strings stay alive for this synchronous call.
+    if unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_EXCL) } == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn install_plan(tmp: &Path, path: &Path) -> std::io::Result<()> {
+    fs::hard_link(tmp, path)
+}
+
+// Publish only complete files. A concurrent creator (including a symlink) wins.
+fn publish_plan(path: &Path, write: impl FnOnce(&mut fs::File) -> std::io::Result<()>) -> Result<(), String> {
+    let tmp = path.with_file_name(format!(".outputs-{}-{}.tmp", std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos()));
+    let mut file = fs::OpenOptions::new().create_new(true).write(true)
+        .open(&tmp).map_err(|e| e.to_string())?;
+    let result = write(&mut file).and_then(|_| file.sync_all());
+    drop(file);
+    let result = result.and_then(|_| install_plan(&tmp, path));
+    if result.is_err() || !cfg!(target_os = "macos") { let _ = fs::remove_file(tmp); }
+    result.map_err(|e| e.to_string())
+}
+
+#[test]
+fn plan_publish_never_exposes_partial_or_replaces_existing() {
+    use std::io::Write;
+    let dir = std::env::temp_dir().join(format!("ff-plan-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let path = dir.join("outputs.json");
+    assert!(publish_plan(&path, |f| {
+        f.write_all(b"{")?;
+        assert!(!path.exists());
+        Err(std::io::Error::other("interrupted"))
+    }).is_err());
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+    publish_plan(&path, |f| f.write_all(b"{}")).unwrap();
+    assert!(publish_plan(&path, |f| f.write_all(b"[]")).is_err());
+    assert_eq!(fs::read(&path).unwrap(), b"{}");
+    fs::remove_dir_all(dir).unwrap();
 }
 #[tauri::command]
 pub fn load_output_plan(project_path: String) -> Result<Option<OutputPlan>, String> {

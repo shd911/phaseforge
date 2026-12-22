@@ -136,6 +136,40 @@ describe("Studio MCP", () => {
     await expect(write("preview_apply", { preview_id: "lost" })).rejects.toThrow(/expired/);
   });
 
+  it("matches the UI preset and rejects conflicting manual shelves",async()=>{
+    await write("bands_edit",{edits:[{band_id:a,preset:"harman"}]});
+    expect(B.presetOfTarget(B.appState.bands[0].target)).toBe("harman");
+    await expect(write("bands_edit",{edits:[{band_id:a,preset:"flat",low_shelf:null}]})).rejects.toThrow(/preset/);
+  });
+
+  it("keeps one 1 − H only on a matching linked linear Custom pair",async()=>{
+    const lp=(params:object)=>write("crossover_edit",{band_id:a,side:"lp",...params});
+    const hp=(params:object)=>write("crossover_edit",{band_id:b,side:"hp",...params});
+    const read=async()=> (await call("project_get")).bands[1].target.high_pass;
+    await lp({linked:false,filter_type:"Custom",q:.708,order:4,freq_hz:1000});
+    await expect(hp({complementary:true,linked:false})).rejects.toThrow(/linked/);
+    await hp({linked:true,complementary:true});
+    expect(await read()).toMatchObject({complementary:true,q:.708,order:4,linear_phase:true});
+    await expect(hp({complementary:true,q:.709})).rejects.toThrow(/match/);
+    await expect(hp({complementary:true,linear_phase:false})).rejects.toThrow(/match/);
+    await hp({complementary:false});
+    expect((await read()).complementary).toBe(false);
+    await hp({complementary:true});
+    await lp({q:.709});
+    expect((await read()).complementary).toBe(false);
+    await lp({q:.7});await hp({complementary:true});await hp({linear_phase:false});
+    expect((await read()).complementary).toBe(false);
+    await hp({complementary:true});await hp({linked:false});
+    expect((await read()).complementary).toBe(false);
+    for (const filter_type of ["Butterworth","Bessel","LinkwitzRiley","Gaussian","Custom"]){
+      await lp({filter_type:"Custom",q:.707,linear_phase:true});
+      await hp({linked:true,complementary:true});await hp({filter_type});
+      expect(await read()).toMatchObject({filter_type,complementary:false});
+    }
+    await hp({complementary:true});await lp({remove:true});
+    expect((await read()).complementary).toBe(false);
+  });
+
   it("propagates linked crossovers while rejecting an inverted passband", async () => {
     await write("crossover_edit", { band_id: a, side: "lp", freq_hz: 1650, linked: false });
     await write("crossover_edit", { band_id: b, side: "hp", freq_hz: 1700, linked: true });

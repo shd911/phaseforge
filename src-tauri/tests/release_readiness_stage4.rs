@@ -52,10 +52,10 @@ fn log_freq_grid(n: usize, fmin: f64, fmax: f64) -> Vec<f64> {
 }
 
 #[test]
+#[ignore = "external measurement fixture required"]
 fn release_readiness_stage4_sum_ir_peq_alignment() {
     let Some(project) = load_fixture() else {
-        eprintln!("[stage4] fixture missing — skipping");
-        return;
+        panic!("required external fixture missing");
     };
     let sample_rate = project.export_sample_rate as f64;
     let freq = log_freq_grid(512, 22.0, 22_000.0);

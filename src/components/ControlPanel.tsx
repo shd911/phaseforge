@@ -8,7 +8,7 @@ import { unwrap } from "solid-js/store";
 import type { FilterType, FilterConfig, ShelfConfig, PeqBand, PeqFilterType } from "../lib/types";
 import { hasNestableRun, isNestedCrossoverMode, type NestedCrossoverMode } from "../lib/nested-crossovers";
 import NumberInput from "./NumberInput";
-import { cloneFilterConfig, complementPartnerOk, measurementKey, F_MIN_WORK, F_MAX_WORK } from "../lib/types";
+import { cloneFilterConfig, sectionTypeDefaults, complementPartnerOk, measurementKey, F_MIN_WORK, F_MAX_WORK } from "../lib/types";
 import {
   activeBand,
   appState,
@@ -890,14 +890,7 @@ function FilterBlock(props: FilterBlockProps) {
                 }
                 const ft = v as FilterType;
                 if (ft === c()!.filter_type && !isComp()) return;
-                const subsonic = ft === "Gaussian" && props.isHighPass ? true : null;
-                if (ft === "Gaussian") {
-                  props.onChange(withOverride({ filter_type: ft, shape: c()!.shape ?? 1.0, q: null, subsonic_protect: subsonic, complementary: false }));
-                } else if (ft === "Custom") {
-                  props.onChange(withOverride({ filter_type: ft, shape: null, q: c()!.q ?? 0.707, subsonic_protect: null, complementary: false }));
-                } else {
-                  props.onChange(withOverride({ filter_type: ft, shape: null, q: null, subsonic_protect: null, complementary: false }));
-                }
+                props.onChange(withOverride(sectionTypeDefaults(ft, !!props.isHighPass, c())));
               }}
             >
               {FILTER_TYPE_ORDER.map((t) => <option value={t}>{FILTER_TYPE_LABEL[t]}</option>)}

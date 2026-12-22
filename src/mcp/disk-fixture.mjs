@@ -17,9 +17,9 @@ export async function diskFixture(){
     }
   };
   const root=await read();
-  const digests=[];
+  const digests=[], spectra=[];
   let queue=Promise.resolve();
-  return {root,digests,call(cmd,args){
+  return {root,digests,spectra,call(cmd,args){
     return queue=queue.then(()=>invoke(cmd,args));
   },async close(){worker.stdin.end();assert.equal((await done)[0],0)}};
   async function invoke(cmd,args){
@@ -48,6 +48,14 @@ export async function diskFixture(){
       assert.equal(b.readUInt32LE(40),args.impulse.length*8);
       assert.equal(b.length,44+args.impulse.length*8);
       for(let i=0;i<args.impulse.length;i++)assert.ok(Math.abs(b.readDoubleLE(44+i*8)-args.impulse[i])<1e-14);
+      spectra.push([500,1000,8000].map(hz=>{
+        let re=0,im=0;
+        for(let i=0;i<args.impulse.length;i++){
+          const x=b.readDoubleLE(44+i*8), w=2*Math.PI*i*hz/48000;
+          re+=x*Math.cos(w); im-=x*Math.sin(w);
+        }
+        return 20*Math.log10(Math.hypot(re,im));
+      }));
       const digest=createHash("sha256").update(b).digest("hex");
       assert.equal(response,digest);
       digests.push(digest);

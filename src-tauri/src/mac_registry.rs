@@ -144,7 +144,17 @@ fn text(p: &Path) -> Option<String> {
 pub async fn player_registry() -> Result<Registry, String> {
     tauri::async_runtime::spawn_blocking(|| {
         let home = dirs::home_dir().ok_or("Нет домашнего каталога")?;
-        let html = text(&home.join("Documents/ChatGPT/настройки маков/Реестр Mac.html"))
+        let registry = std::env::var_os("PHASEFORGE_MAC_REGISTRY")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| {
+                let standard = home.join("Documents/PhaseForge Studio/Mac.html");
+                if standard.exists() { standard } else {
+                    // Existing local installations before b174.
+                    home.join("Documents/ChatGPT/настройки маков/Реестр Mac.html")
+                }
+            });
+        if !registry.is_absolute() { return Err("Укажите абсолютный путь к реестру".into()); }
+        let html = text(&registry)
             .ok_or("Локальный реестр Mac недоступен. Введите SSH вручную.")?;
         let conf = text(&home.join(".ssh/config")).unwrap_or_default();
         parse(&html, &conf)

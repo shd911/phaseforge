@@ -151,6 +151,25 @@ export function complementPartnerOk(partner: FilterConfig | null | undefined): b
   return !!partner && partner.filter_type === "Custom" && (partner.q ?? 0.707) <= COMPLEMENT_CUSTOM_Q_MAX;
 }
 
+export function sectionTypeDefaults(type: FilterConfig["filter_type"], hp: boolean,
+  previous?: FilterConfig | null) {
+  return {
+    filter_type: type,
+    shape: type === "Gaussian" ? previous?.shape ?? 1 : null,
+    q: type === "Custom" ? previous?.q ?? 0.707 : null,
+    subsonic_protect: hp && type === "Gaussian" ? true : null,
+    complementary: false,
+  };
+}
+
+/** Normalize edits only. Existing saved targets keep their original DSP until edited. */
+export function editedSection(config: FilterConfig, partner: FilterConfig | null | undefined): FilterConfig {
+  const result = cloneFilterConfig(config);
+  result.complementary = !!config.complementary && config.linear_phase
+    && complementPartnerOk(config) && complementPartnerOk(partner);
+  return result;
+}
+
 export interface TargetResponse {
   magnitude: number[];
   phase: number[];
