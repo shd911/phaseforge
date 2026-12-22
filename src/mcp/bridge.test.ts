@@ -155,7 +155,8 @@ describe("Studio MCP", () => {
     const hp=(params:object)=>write("crossover_edit",{band_id:b,side:"hp",...params});
     await lp({linked:false,filter_type:"Custom",q:.5,freq_hz:1000,linear_phase:false,order:4});
     await hp({linked:false,filter_type:"Bessel",freq_hz:2000});
-    await hp({linked:true});
+    await expect(hp({remove:false})).rejects.toThrow(/parameter/);
+    await hp({linked:true,remove:false});
     const pair=async()=>{
       const p=(await call("project_get")).bands;
       return [p[0].target.low_pass,p[1].target.high_pass];
@@ -171,6 +172,13 @@ describe("Studio MCP", () => {
     await hp({remove:true});
     expect((await call("project_get")).bands[0].linked_to_next).toBe(true);
     expect((await pair())[0].complementary).toBe(false);
+    await lp({linked:false,freq_hz:3000});
+    await write("crossover_edit",{band_id:b,side:"lp",freq_hz:2000});
+    await lp({linked:true});
+    expect((await pair())[1]).toBeNull();
+    await expect(lp({freq_hz:3100})).rejects.toThrow(/below/);
+    await expect(hp({freq_hz:3000})).rejects.toThrow(/below/);
+    expect((await pair())[1]).toBeNull();
   });
 
   it("keeps one 1 − H only on a matching linked linear Custom pair",async()=>{

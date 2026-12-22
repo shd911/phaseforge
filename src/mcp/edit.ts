@@ -54,10 +54,12 @@ function crossover(a: Args) {
   const adjacent = !!(left && right),
     link = a.linked ?? (adjacent && left.linkedToNext);
   guard(adjacent || a.linked === undefined, "No adjacent driver on that side");
-  guard(Object.keys(a).length > 3, "Specify a crossover parameter");
+  const edits = Object.keys(a).filter(k => !["revision","band_id","side","linked"].includes(k)
+    && !(k === "remove" && a.remove === false));
+  guard(edits.length || a.linked !== undefined, "Specify a crossover parameter");
   // A pure link operation has the same direction as the UI switch, regardless
   // of which endpoint the client addressed. Never rewrite HP back into LP.
-  if (a.linked !== undefined && Object.keys(a).length === 4) {
+  if (a.linked !== undefined && !edits.length) {
     if (a.linked && left.target.low_pass && right.target.high_pass)
       guard(left.target.low_pass.freq_hz < (right.target.low_pass?.freq_hz ?? Infinity),
         "Linked HP must be below LP");

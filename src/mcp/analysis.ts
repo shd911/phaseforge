@@ -35,9 +35,11 @@ async function response(a: Args) {
   let mag: number[] | null,
     phase: number[] | null,
     coherent: boolean | null = null;
+  let designDelay = false;
   if (bs.length > 1) {
     guard(["corrected", "target"].includes(curve), "Choose one band for this curve");
     const r = await evaluateSum(bs, { freq, sampleRate: sr });
+    designDelay = r.targetDelayed;
     mag = curve === "corrected" ? r.sumCorrectedMag : r.sumTargetMag;
     phase = curve === "corrected" ? r.sumCorrectedPhase : r.sumTargetPhase;
     coherent = curve === "corrected" ? r.correctedCoherent : null;
@@ -72,7 +74,7 @@ async function response(a: Args) {
       curve === "combined" ? "Target with PEQ and phase trims. " : "") +
       (bs.length > 1
         ? curve === "target"
-          ? "Coherent ideal sum with polarity and design delay only in a project without measurements"
+          ? "Coherent ideal sum with polarity, design delay " + (designDelay ? "applied" : "excluded")
           : "Studio normalized sum with host delay and polarity"
         : curve === "fir"
           ? "Normalized FIR before polarity, file latency removed"
