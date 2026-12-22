@@ -116,7 +116,7 @@
    },
    "target_enabled": true,
    "inverted": false,
-   "linked_to_next": true,
+   "linked_to_next": false,
    "peq_bands": [
     {
      "freq_hz": 40,
@@ -216,16 +216,7 @@
     "reference_level_db": 0,
     "tilt_db_per_octave": 0,
     "tilt_ref_freq": 1000,
-    "high_pass": {
-     "filter_type": "LinkwitzRiley",
-     "order": 4,
-     "freq_hz": 2500,
-     "shape": null,
-     "linear_phase": false,
-     "q": null,
-     "subsonic_protect": null,
-     "complementary": false
-    },
+    "high_pass": null,
     "low_pass": {
      "filter_type": "LinkwitzRiley",
      "order": 1,

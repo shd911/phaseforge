@@ -22,6 +22,6 @@ for line in Path(sys.argv[1]).read_text().splitlines():
 for name in ("crossover_edit", "bands_edit", "project_save", "preview_apply"):
     if name not in errors:
         raise SystemExit(f"Missing explicit refusal: {name}")
-if seen != expected or disk != 6 or rates != {48000, 96000}:
+if seen != expected or disk != 8 or rates != {48000, 96000}:
     raise SystemExit(f"Missing {sorted(expected - seen)}, unexpected {sorted(seen - expected)}, WAV {disk}")
 print(f"{len(seen)} commands verified, {disk} WAVs")

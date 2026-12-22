@@ -3,7 +3,7 @@ import { attachFieldWheel, throttleTrailing } from "../lib/wheel-step";
 
 interface NumberInputProps {
   value: number;
-  onChange: (value: number) => void;
+  onChange: (value: number) => unknown;
   min: number;
   max: number;
   step: number;
@@ -53,6 +53,12 @@ export default function NumberInput(props: NumberInputProps) {
   // the parent — every blur/Enter/Escape used to call onChange with the same
   // value: the project went «изменён», an empty undo step appeared, the band
   // re-evaluated, and an HP/LP edit switched a disabled target back on.
+  const notify = (v: number) => {
+    if (props.onChange(v) === false) {
+      val = props.value;
+      inputEl.value = fmt(val);
+    }
+  };
   const push = (v: number) => {
     const next = parseFloat(v.toFixed(prec()));
     inputEl.value = fmt(next);
@@ -60,14 +66,14 @@ export default function NumberInput(props: NumberInputProps) {
     // used to land 120 ms later and overwrite the newer one. If the parent
     // has not seen the wheel's last value yet, an unchanged push still sends it.
     const wheelPending = notifyThrottled.cancel();
-    if (next === val) { if (wheelPending) props.onChange(val); return; }
+    if (next === val) { if (wheelPending) notify(val); return; }
     val = next;
-    props.onChange(val);
+    notify(val);
   };
   // b141.43: wheel gestures update the field every step but the parent (a
   // filter frequency, a tolerance…) at most every 120 ms plus the final
   // value — each onChange can start a full re-evaluation.
-  const notifyThrottled = throttleTrailing((v: number) => props.onChange(v), 120);
+  const notifyThrottled = throttleTrailing(notify, 120);
   // b141.118: never call onChange after unmount — the handler may already
   // point at another band.
   onCleanup(() => notifyThrottled.cancel());

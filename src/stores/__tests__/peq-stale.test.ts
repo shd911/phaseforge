@@ -15,7 +15,7 @@ import { describe, it, expect, beforeEach, vi } from "vitest";
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn(async () => undefined) }));
 
 import {
-  appState, addBand, setExportSampleRate, setBandPeqBands,
+  appState, addBand, toggleBandLinked, setExportSampleRate, setBandPeqBands,
   setBandHighPass, setBandPeqOptimizedTarget,
 } from "../bands";
 import { captureOptimizedTarget, peqStale } from "../peq-optimize";
@@ -29,6 +29,8 @@ const HP: FilterConfig = {
 function seedBand() {
   addBand();                       // addBand() returns void; it activates the new band
   const id = appState.activeBandId;
+  // Isolate the 80 Hz test section from previous test bands.
+  toggleBandLinked(appState.bands.at(-2)!.id);
   setBandHighPass(id, { ...HP });
   setBandPeqBands(id, [
     { freq_hz: 100, gain_db: -3, q: 2, enabled: true, filter_type: "Peaking" },

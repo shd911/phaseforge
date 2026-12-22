@@ -127,6 +127,34 @@ it.skipIf(!(globalThis as any).process.env.PF_TEST_DISK)("persists a native proj
     expect(savedTrace.uuid).toBe(uuid);
     expect(savedTrace.info.studioCapture).toMatchObject(studioCapture);
     expect(savedTrace.ir.timingReference).toBe("Acoustic");
+    // Remove the right band with 1-H active on the surviving left LP.
+    await hp({filter_type:"Custom",freq_hz:3333,q:.707,linear_phase:true});
+    await edit("crossover_edit",{band_id:ids[1],side:"lp",complementary:true});
+    await edit("band_remove",{band_id:ids[2]});
+    await edit("project_save");
+    const reopened=await edit("project_open",{recent_id:last.recent_id});
+    expect(reopened.bands[1].target.low_pass).toMatchObject({freq_hz:3333,filter_type:"Custom",q:.707,complementary:false});
+    const surviving=await call("response",{band_ids:[ids[1]],curve:"target",frequencies_hz:[1000,3333,8000]});
+    await edit("export_wav",{band_ids:[ids[1]]});
+    const [,pass,stop]=disk.spectra.at(-1)!;
+    console.log("Detached LP after reopening",surviving.magnitude_db,pass,stop);
+    expect(stop-pass).toBeLessThan(-25);
+    expect(Math.abs(stop-pass-(surviving.magnitude_db[2]-surviving.magnitude_db[0]))).toBeLessThan(.25);
+    // Mirror case: remove the left member and leave exactly one HP.
+    await edit("crossover_edit",{band_id:ids[1],side:"lp",remove:true});
+    await edit("crossover_edit",{band_id:ids[0],side:"lp",linked:false,filter_type:"Custom",freq_hz:3333,q:.707,order:4,linear_phase:true});
+    await edit("crossover_edit",{band_id:ids[1],side:"hp",linked:true,complementary:true});
+    await edit("band_remove",{band_id:ids[0]});
+    await edit("project_save");
+    const alone=await edit("project_open",{recent_id:last.recent_id});
+    expect(alone.bands).toHaveLength(1);
+    expect(alone.bands[0].target.high_pass).toMatchObject({freq_hz:3333,filter_type:"Custom",q:.707,complementary:false});
+    const highTarget=await call("response",{band_ids:[ids[1]],curve:"target",frequencies_hz:[1000,3333,8000]});
+    await edit("export_wav",{band_ids:[ids[1]]});
+    const [,below,above]=disk.spectra.at(-1)!;
+    console.log("Detached HP after reopening",highTarget.magnitude_db,below,above);
+    expect(below-above).toBeLessThan(-35);
+    expect(Math.abs(below-above-(highTarget.magnitude_db[0]-highTarget.magnitude_db[2]))).toBeLessThan(.25);
   }finally{useNative.value=false;await disk.close()}
 },30000);
 it("creates a sibling, edits, saves, reviews and verifies export through the command dispatcher",async()=>{

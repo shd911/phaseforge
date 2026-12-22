@@ -51,6 +51,9 @@ describe("project schema contract (TS → Rust)", () => {
     setNestedCrossoversMode("high_first");
     const lr = (freq_hz: number) => ({ filter_type: "LinkwitzRiley" as const, order: 1, freq_hz, shape: null, linear_phase: true, q: null });
     const tree = [addBand, addBand, addBand].map((add) => { add(); return appState.bands[appState.bands.length - 1].id; });
+    // The preceding measured LP is 2500 Hz. Start a separate tree below it.
+    if (b.linkedToNext) toggleBandLinked(b.id);
+    setBandHighPass(tree[0], null);
     setBandLowPass(tree[0], lr(200));
     setBandHighPass(tree[1], lr(200));
     setBandLowPass(tree[1], lr(2000));

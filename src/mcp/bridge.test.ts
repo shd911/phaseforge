@@ -233,3 +233,41 @@ describe("Studio MCP", () => {
     expect(revision()).toBe(after.revision);
   });
 });
+
+it("rejects crossing on link and from either endpoint before touching revision, history or state",async()=>{
+  const edge=(band_id:string,side:string,params:object)=>write("crossover_edit",{band_id,side,...params});
+  await edge(a,"hp",{freq_hz:500});
+  await edge(a,"lp",{freq_hz:3000,linked:false});
+  await edge(b,"hp",{freq_hz:1000,linked:false});
+  await edge(b,"lp",{freq_hz:2000});
+  const refused=async(id:string,side:string,params:object)=>{
+    H.clearHistory();B.setIsDirty(false);
+    const before=JSON.stringify(B.appState),rev=revision();
+    await expect(edge(id,side,params)).rejects.toThrow(/below|exceed/);
+    expect(revision()).toBe(rev);expect(JSON.stringify(B.appState)).toBe(before);
+    expect(B.isDirty()).toBe(false);expect(H.canUndo()).toBe(false);
+  };
+  await refused(a,"lp",{linked:true});
+  await refused(b,"hp",{linked:true,remove:false});
+  await edge(a,"lp",{freq_hz:1000,linked:true});
+  await refused(a,"lp",{freq_hz:2000});
+  await refused(b,"hp",{freq_hz:500});
+});
+
+it.each(["hp","lp"])("clears detached %s complements on move and deletion, preserving unrelated links",async(side)=>{
+  const lp={band_id:a,side:"lp"},hp={band_id:b,side:"hp"};
+  await write("crossover_edit",{...lp,linked:false,filter_type:"Custom",freq_hz:3333,q:.707,order:4,linear_phase:true});
+  await write("crossover_edit",{...hp,linked:true,filter_type:"Custom",freq_hz:3333,q:.707,order:4,linear_phase:true});
+  await write("crossover_edit",{...(side==="hp"?hp:lp),complementary:true});
+  const read=()=>side==="hp"?B.appState.bands.find(x=>x.id===b)!.target.high_pass:B.appState.bands.find(x=>x.id===a)!.target.low_pass;
+  await write("band_add",{});
+  expect(read()?.complementary).toBe(true);
+  const third=B.appState.bands[2].id;
+  await write("band_move",{band_id:third,index:1});
+  expect(read()).toMatchObject({freq_hz:3333,complementary:false});
+  H.undo();
+  expect(read()?.complementary).toBe(true);
+  vi.mocked(ask).mockResolvedValueOnce(true);
+  await write("band_remove",{band_id:side==="hp"?a:b});
+  expect(read()).toMatchObject({freq_hz:3333,filter_type:"Custom",q:.707,complementary:false});
+});

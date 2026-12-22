@@ -60,9 +60,8 @@ function crossover(a: Args) {
   // A pure link operation has the same direction as the UI switch, regardless
   // of which endpoint the client addressed. Never rewrite HP back into LP.
   if (a.linked !== undefined && !edits.length) {
-    if (a.linked && left.target.low_pass && right.target.high_pass)
-      guard(left.target.low_pass.freq_hz < (right.target.low_pass?.freq_hz ?? Infinity),
-        "Linked HP must be below LP");
+    const problem = a.linked && B.linkConflict(hp ? i-1 : i);
+    if (problem) throw Error(problem);
     if (!!left.linkedToNext !== a.linked)
       group("Crossover link", () => B.toggleBandLinked(left.id));
     return;
@@ -107,8 +106,8 @@ function crossover(a: Args) {
       !a.subsonic_protect || (hp && type === "Gaussian" && freq > 40),
       "Protection needs Gaussian HP above 40 Hz",
     );
-    if (!hp || link) guard((left.target.high_pass?.freq_hz ?? 0) < freq, "LP must exceed HP");
-    if (hp || link) guard((right.target.low_pass?.freq_hz ?? Infinity) > freq, "HP must be below LP");
+    const problem = B.crossoverConflict(hp ? i-1 : i, freq, !hp || link, hp || link);
+    if (problem) throw Error(problem);
     if (link)
       guard(
         hp ? left.target.low_pass : right.target.high_pass,

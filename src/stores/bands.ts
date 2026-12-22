@@ -1,3 +1,4 @@
+import { showToast } from "../lib/toast";
 import { withoutBand, validateGeometry, type Geometry } from "../lib/geometry";
 import { separateHistoryEdits, historyEpoch } from "./history";
 import { createStore, reconcile, unwrap } from "solid-js/store";
@@ -140,6 +141,8 @@ function captureLayout(): PrevLayout {
 function isOnDefaultSplit(b: BandState, prev: PrevLayout | undefined): boolean {
   const hp = b.target.high_pass, lp = b.target.low_pass;
   if (!hp && !lp) return true;
+  // A Custom pair at the default frequency still carries explicit Q/order.
+  if (hp?.filter_type === "Custom" || lp?.filter_type === "Custom") return false;
   const i = prev?.idx.get(b.id);
   if (prev === undefined || i === undefined) return true; // a new band
   const x = equalOctaveCrossovers(prev.n);
@@ -171,6 +174,14 @@ function repairEdges(hp: Xo[], lp: Xo[]): Set<number> {
       else { hp[i + 1] = cloneFilterConfig(src); touched.add(i + 1); }
     } else if (lo < hi) {
       const f = Math.round(Math.sqrt(lo * hi));
+      if (src?.filter_type === "Custom") {
+        // The new neighbour cannot share this explicit crossover. Fill only
+        // the missing side and preserve the survivor's frequency, Q and order.
+        if (!l && f > lo) { lp[i] = { ...DEFAULT_FILTER, freq_hz: f }; touched.add(i); }
+        if (!h && f < hi) { hp[i+1] = { ...DEFAULT_FILTER, freq_hz: f }; touched.add(i+1); }
+        continue;
+      }
+      if (f <= lo || f >= hi) continue;
       const base = src ? cloneFilterConfig(src) : DEFAULT_FILTER;
       lp[i] = { ...base, freq_hz: f };
       hp[i + 1] = { ...base, freq_hz: f };
@@ -414,7 +425,10 @@ export function addBand() {
     // b141.121 (external audit 2026-10-29): only the new pair gets a link. Every
     // pair used to be relinked here, so a pair the user had unlinked was
     // linked again and its neighbour's crossover rewritten.
-    if (state.bands.length > 0) setState("bands", state.bands.length - 1, "linkedToNext", true);
+    if (state.bands.length > 0) {
+      clearComplement(state.bands.length - 1);
+      setState("bands", state.bands.length - 1, "linkedToNext", true);
+    }
     if(state.hqp)setState("hqp",undefined);
     setState("bands", (prev) => [...prev, band]);
     setState("nextBandNum", num + 1);
@@ -477,6 +491,9 @@ export function removeBand(id: string) {
   parkHeavy(state.bands[idx]);
   const prev = captureLayout();
   batch(() => {
+    // Both old ordered pairs disappear, even if the new pair stays linked.
+    clearComplement(idx - 1);
+    clearComplement(idx);
     // b140.8.2: linkedToNext describes positional coupling — the two pairs
     // around the deleted band become one. b141.121: it stays linked only if
     // both were, so a pair the user unlinked does not come back linked. The
@@ -557,12 +574,19 @@ export function moveBand(fromIdx: number, toIdx: number) {
 
   const n = bands.length;
   for (let i = 0; i < n; i++) {
+    // Clear orphan flags on the clones before repairEdges can copy them.
+    const old = bandIndex(bands[i].id);
+    const {high_pass: hp, low_pass: lp} = bands[i].target;
+    if (hp?.complementary && (!i || state.bands[old-1]?.id !== bands[i-1].id ||
+        !state.bands[old-1]?.linkedToNext)) hp.complementary = false;
+    if (lp?.complementary && (i === n-1 || state.bands[old+1]?.id !== bands[i+1].id ||
+        !state.bands[old]?.linkedToNext)) lp.complementary = false;
     // First band (bass): remove HP, keep LP
-    if (i === 0 && bands[i].target.high_pass) {
+    if (i === 0 && hp && hp.filter_type !== "Custom") {
       bands[i].target = { ...bands[i].target, high_pass: null };
     }
     // Last band (tweeter): remove LP, keep HP
-    if (i === n - 1 && bands[i].target.low_pass) {
+    if (i === n - 1 && lp && lp.filter_type !== "Custom") {
       bands[i].target = { ...bands[i].target, low_pass: null };
     }
   }
@@ -757,6 +781,27 @@ export function toggleBandInverted(bandId: string) {
 }
 
 // Связь LP текущей полосы ↔ HP следующей
+/** Shared preflight for field edits, plot drags, link buttons and both transports.
+ * left is the LP index (-1 for the very first HP). Never mutate on rejection. */
+export function crossoverConflict(left: number, hz: number, lp: boolean, hp: boolean) {
+  if (lp && !(hz > (state.bands[left]?.target.high_pass?.freq_hz ?? 0)))
+    return "ФНЧ должен быть выше ФВЧ / LP must exceed HP";
+  if (hp && !(hz < (state.bands[left+1]?.target.low_pass?.freq_hz ?? Infinity)))
+    return "ФВЧ должен быть ниже ФНЧ / HP must be below LP";
+  return "";
+}
+
+export function linkConflict(left: number) {
+  const lp = state.bands[left]?.target.low_pass;
+  return lp && state.bands[left+1]?.target.high_pass
+    ? crossoverConflict(left, lp.freq_hz, true, true) : "";
+}
+
+function rejectEdit(message: string) {
+  showToast(message, "warn");
+  return false;
+}
+
 function clearComplement(left: number) {
   if (state.bands[left]?.target.low_pass?.complementary)
     setState("bands", left, "target", "low_pass", "complementary", false);
@@ -767,8 +812,10 @@ function clearComplement(left: number) {
 export function toggleBandLinked(bandId: string, editFollows = false) {
   const idx = bandIndex(bandId);
   if (idx < 0 || idx >= state.bands.length - 1) return; // нельзя link последнюю полосу
-  pushHistory("Toggle link");
   const newVal = !state.bands[idx].linkedToNext;
+  const problem = newVal && !editFollows && linkConflict(idx);
+  if (problem) return rejectEdit(problem);
+  pushHistory("Toggle link");
   setState("bands", idx, "linkedToNext", newVal);
   // При включении связи — синхронизируем LP → HP следующей (freq + type + order + linear_phase)
   if (!newVal) clearComplement(idx);
@@ -857,17 +904,13 @@ export function setBandHighShelf(bandId: string, shelf: ShelfConfig | null) {
 export function setBandHighPass(bandId: string, config: import("../lib/types").FilterConfig | null) {
   const idx = bandIndex(bandId);
   if (idx < 0) return;
+  const linked = !!state.bands[idx - 1]?.linkedToNext;
+  const problem = config && crossoverConflict(idx - 1, config.freq_hz, linked, true);
+  if (problem) return rejectEdit(problem);
   pushHistory("Edit crossover");
   // Deep clone to prevent shared reference with LP in SolidJS store
   if (config) config = editedSection(config, state.bands[idx - 1]?.linkedToNext ? state.bands[idx - 1]?.target.low_pass : null);
   else clearComplement(idx - 1);
-  // Валидация: HP freq не может быть >= LP freq (enforce 5% minimum gap)
-  if (config) {
-    const lpFreq = state.bands[idx].target.low_pass?.freq_hz;
-    if (lpFreq != null && config.freq_hz >= lpFreq) {
-      config = { ...config, freq_hz: Math.round(lpFreq * 0.95) };
-    }
-  }
   batch(() => {
     // Force SolidJS to create a fresh store node by setting to null first.
     // Without this, SolidJS uses mergeStoreNode (in-place update) which
@@ -901,17 +944,13 @@ export function setBandHighPass(bandId: string, config: import("../lib/types").F
 export function setBandLowPass(bandId: string, config: import("../lib/types").FilterConfig | null) {
   const idx = bandIndex(bandId);
   if (idx < 0) return;
+  const linked = !!state.bands[idx]?.linkedToNext;
+  const problem = config && crossoverConflict(idx, config.freq_hz, true, linked);
+  if (problem) return rejectEdit(problem);
   pushHistory("Edit crossover");
   // Deep clone to prevent shared reference with HP in SolidJS store
   if (config) config = editedSection(config, state.bands[idx]?.linkedToNext ? state.bands[idx + 1]?.target.high_pass : null);
   else clearComplement(idx);
-  // Валидация: LP freq не может быть <= HP freq (enforce 5% minimum gap)
-  if (config) {
-    const hpFreq = state.bands[idx].target.high_pass?.freq_hz;
-    if (hpFreq != null && config.freq_hz <= hpFreq) {
-      config = { ...config, freq_hz: Math.round(hpFreq * 1.05) };
-    }
-  }
   batch(() => {
     // Force fresh store node — see comment in setBandHighPass
     if (config && state.bands[idx].target.low_pass != null) {
