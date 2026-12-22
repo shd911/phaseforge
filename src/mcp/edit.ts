@@ -3,7 +3,7 @@ import * as B from "../stores/bands";
 import * as H from "../stores/history";
 import * as P from "../stores/peq-optimize";
 import * as U from "../stores/studio";
-import { complementPartnerOk, sectionTypeDefaults } from "../lib/types";
+import { complementPartnerOk, restoredSection, sectionTypeDefaults } from "../lib/types";
 import type { FilterConfig, PeqBand, ExclusionZone } from "../lib/types";
 import { band, bands, selected, settings } from "./model";
 import { edgeKey } from "../lib/phase-preview";
@@ -50,7 +50,6 @@ function crossover(a: Args) {
     hp = a.side === "hp";
   const left = bands()[hp ? i - 1 : i],
     right = bands()[hp ? i : i + 1];
-  const current = hp ? b.target.high_pass : b.target.low_pass;
   const adjacent = !!(left && right),
     link = a.linked ?? (adjacent && left.linkedToNext);
   guard(adjacent || a.linked === undefined, "No adjacent driver on that side");
@@ -73,6 +72,8 @@ function crossover(a: Args) {
       "Removal cannot include filter edits",
     );
   const partner = hp ? left?.target.low_pass : right?.target.high_pass;
+  const current = (hp ? b.target.high_pass : b.target.low_pass) ??
+    (link && partner ? restoredSection(partner, hp) : null);
   const mirror = a.complementary === true ? partner : null;
   if (a.complementary === true) {
     guard(link && mirror && complementPartnerOk(mirror), "1 − H needs a linked Custom Q partner ≤ 0.708");
@@ -108,11 +109,6 @@ function crossover(a: Args) {
     );
     const problem = B.crossoverConflict(hp ? i-1 : i, freq, !hp || link, hp || link);
     if (problem) throw Error(problem);
-    if (link)
-      guard(
-        hp ? left.target.low_pass : right.target.high_pass,
-        "Create the opposite section first with linked=false",
-      );
   }
   group("Crossover", () => {
     if (adjacent && !!left.linkedToNext !== !!link) B.toggleBandLinked(left.id, true);

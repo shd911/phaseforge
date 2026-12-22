@@ -8,7 +8,7 @@ import { unwrap } from "solid-js/store";
 import type { FilterType, FilterConfig, ShelfConfig, PeqBand, PeqFilterType } from "../lib/types";
 import { hasNestableRun, isNestedCrossoverMode, type NestedCrossoverMode } from "../lib/nested-crossovers";
 import NumberInput from "./NumberInput";
-import { cloneFilterConfig, sectionTypeDefaults, complementPartnerOk, measurementKey, F_MIN_WORK, F_MAX_WORK } from "../lib/types";
+import { cloneFilterConfig, restoredSection, sectionTypeDefaults, complementPartnerOk, measurementKey, F_MIN_WORK, F_MAX_WORK } from "../lib/types";
 import {
   activeBand,
   appState,
@@ -633,7 +633,8 @@ export function BandFilterBlock(props: {
           memo().set(props.bandId, cur);
           set(null);
         } else {
-          set(memo().get(props.bandId) ?? fresh());
+          const live = partner();
+          set(live ? restoredSection(live, isHp()) : memo().get(props.bandId) ?? fresh());
         }
       }}
       onChange={(c) => set(c)}

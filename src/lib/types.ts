@@ -162,6 +162,17 @@ export function sectionTypeDefaults(type: FilterConfig["filter_type"], hp: boole
   };
 }
 
+/** On explicit re-enable the live linked side outranks stale UI memory.
+ * Never copy subtraction, nested sections or the other side's HP protection. */
+export function restoredSection(partner: FilterConfig, hp: boolean): FilterConfig {
+  return {
+    ...sectionTypeDefaults(partner.filter_type, hp, partner),
+    freq_hz: partner.freq_hz,
+    order: partner.order,
+    linear_phase: partner.linear_phase,
+  };
+}
+
 /** Normalize edits only. Existing saved targets keep their original DSP until edited. */
 export function editedSection(config: FilterConfig, partner: FilterConfig | null | undefined): FilterConfig {
   const result = cloneFilterConfig(config);
