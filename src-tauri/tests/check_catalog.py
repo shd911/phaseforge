@@ -1,5 +1,6 @@
 """Require successful responses through the chosen transport for the whole Studio catalog."""
 import json
+import re
 from pathlib import Path
 import sys
 
@@ -9,7 +10,11 @@ seen = set()
 disk = 0
 errors = set()
 rates = set()
-for line in Path(sys.argv[1]).read_text().splitlines():
+# Vitest on GitHub Actions emits ANSI SGR around numeric WAV metadata.
+# Keep the same strict numeric and catalog checks for both log formats.
+sgr = re.compile(r"\x1b\[[0-9;]*m")
+for raw in Path(sys.argv[1]).read_text().splitlines():
+    line = sgr.sub("", raw)
     if "PF_CASE [" in line:
         name, status, *_ = json.JSONDecoder().raw_decode(line.split("PF_CASE ", 1)[1])[0]
         if status == "ok":
