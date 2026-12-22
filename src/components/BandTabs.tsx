@@ -3,7 +3,7 @@ import { ask } from "@tauri-apps/plugin-dialog";
 import {
   appState,
   addBand,
-  removeBand,
+  removeBand, removalMessage, geometryStamp,
   setActiveBand,
   setActiveBandSum,
   moveBand,
@@ -41,8 +41,9 @@ export default function BandTabs() {
   }
 
   async function confirmRemove(id: string, name: string) {
-    const confirmed = await ask(L(`Удалить полосу «${name}»?`, `Delete band “${name}”?`), { title: L("Удаление полосы", "Delete band"), kind: "warning" });
-    if (confirmed) removeBand(id);
+    const stamp = geometryStamp();
+    const confirmed = await ask(removalMessage(id, name), { title: L("Удаление полосы", "Delete band"), kind: "warning" });
+    if (confirmed && stamp === geometryStamp()) removeBand(id);
   }
 
   function handlePointerDown(e: PointerEvent, idx: number) {

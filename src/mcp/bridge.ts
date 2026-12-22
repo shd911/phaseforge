@@ -10,7 +10,7 @@ import {filesReport,sourcePreview,savedMeasurements,storeSource} from "./assets"
 import {capturePanel,importPanel} from "../lib/capture-controls";
 import {referenceMismatch} from "../lib/rew-capture";
 import {loadSweep,observedSweep,verifySweep} from "../lib/measurement-sweep";
-import {exportSampleRate,appState} from "../stores/bands";
+import {complementIssues,repairMessage,repairComplements,geometryStamp,removalMessage,removalPlan,exportSampleRate,appState} from "../stores/bands";
 import {hasDriverData} from "../lib/geometry";
 import {preset} from "../lib/hqp";
 import {autoPlayerBlock,localPlayer,playerTarget} from "../lib/player-link";
@@ -124,7 +124,7 @@ async function read(name: string, a: Args) {
     }
     case "rew_list":return listRew(a.port);
     case "project_get":
-      return project();
+      return {...project(), complement_issues:complementIssues()};
     case "project_recent": {
       const list = await paths();
       for (const [id, p] of recents) if (!list.includes(p)) recents.delete(id);
@@ -327,8 +327,19 @@ async function change(req: Request) {
       p.commit();
       break;
     }
+    case "crossover_repair": {
+      guard(complementIssues().length, "No incompatible 1 − H sections");
+      const stamp = geometryStamp();
+      await confirm(repairMessage());
+      guard(repairComplements(stamp), "Stale or busy project");
+      break;
+    }
     default:
-      if (name === "band_remove") await confirm("Удалить полосу «" + band(a.band_id).name + "»?");
+      if (name === "band_remove") {
+        const plan = removalPlan(a.band_id);
+        if (plan && !plan.valid) throw Error(plan.note);
+        await confirm(removalMessage(a.band_id, band(a.band_id).name));
+      }
       if (name === "settings_edit")
         await confirm(
           "Изменить настройки проекта? Они вне истории отмены.\n" +

@@ -155,6 +155,30 @@ it.skipIf(!(globalThis as any).process.env.PF_TEST_DISK)("persists a native proj
     console.log("Detached HP after reopening",highTarget.magnitude_db,below,above);
     expect(below-above).toBeLessThan(-35);
     expect(Math.abs(below-above-(highTarget.magnitude_db[0]-highTarget.magnitude_db[2]))).toBeLessThan(.25);
+    // Native save/open and DSP, isolated from any live project.
+    const bands=[1,2,3].map(B.createBand);
+    const f=(freq_hz:number)=>({freq_hz,filter_type:"LinkwitzRiley" as const,order:4,linear_phase:true,shape:null,q:null});
+    bands.forEach(b=>b.targetEnabled=true);
+    bands[0].target.low_pass={...f(300),complementary:true};bands[1].target.high_pass=f(300);
+    bands[1].target.low_pass=f(3000);bands[2].target.high_pass=f(3000);
+    bands[0].linkedToNext=bands[1].linkedToNext=true;
+    B.resetAppState({bands,activeBandId:bands[1].id,nextBandNum:4,showMag:true,showPhase:true,showTarget:true});
+    B.markDirty();await edit("project_save");
+    const saves=()=>ipc.mock.calls.filter(([cmd])=>cmd==="save_project").length;
+    const count=saves();
+    const reload=()=>edit("project_open",{recent_id:last.recent_id});
+    const legacy=await reload();
+    expect(legacy.bands[0].target.low_pass.complementary).toBe(true);expect(legacy.dirty).toBe(false);
+    expect((await call("project_get")).complement_issues).toHaveLength(1);
+    await edit("crossover_repair");expect(saves()).toBe(count);
+    await edit("project_save");await reload();
+    expect((await call("project_get")).complement_issues).toEqual([]);
+    await edit("band_remove",{band_id:bands[1].id});
+    await edit("project_save");const joined=await reload();
+    expect(joined.bands[0].target.low_pass.freq_hz).toBe(3000);
+    expect(joined.bands[1].target.high_pass.freq_hz).toBe(3000);
+    const joinedSum=await call("response",{band_ids:joined.bands.map((x:any)=>x.id),curve:"target",frequencies_hz:[100,300,600,1000,2000,3000,6000,12000]});
+    expect(Math.max(...joinedSum.magnitude_db.map(Math.abs))).toBeLessThan(.01);
   }finally{useNative.value=false;await disk.close()}
 },30000);
 it("creates a sibling, edits, saves, reviews and verifies export through the command dispatcher",async()=>{

@@ -4,7 +4,7 @@ import { separateHistoryEdits, historyEpoch } from "./history";
 import { createStore, reconcile, unwrap } from "solid-js/store";
 import { createSignal, batch, untrack, createRoot, createEffect, createComputed, on, type Accessor } from "solid-js";
 import type { Measurement, TargetCurve, ShelfConfig, MergeConfig, PeqBand, FirResult, WindowType, ExclusionZone, AnalysisResult, PeqOptimizedTarget, FilterConfig } from "../lib/types";
-import { MEASUREMENT_COLORS, editedSection, cloneFilterConfig, withCrossoverOf, F_MIN_WORK, F_MAX_WORK } from "../lib/types";
+import { MEASUREMENT_COLORS, complementPartnerOk, editedSection, cloneFilterConfig, withCrossoverOf, F_MIN_WORK, F_MAX_WORK } from "../lib/types";
 import { nestedCrossoverSections, type NestedCrossoverMode } from "../lib/nested-crossovers";
 import {
   pushHistory,
@@ -224,6 +224,13 @@ function assignDefaultTargets(bands: BandState[], prev?: PrevLayout) {
   }
   const repaired = repairEdges(hp, lp);
   for (let i = 0; i < n; i++) {
+    // Never label divergent repaired edges as linked. This also covers a
+    // manual half-edge that cannot be mirrored across the next outer filter.
+    if (bands[i].linkedToNext && lp[i] && hp[i+1] && lp[i]!.freq_hz !== hp[i+1]!.freq_hz) {
+      setState("bands", i, "linkedToNext", false);
+      lp[i]!.complementary = hp[i+1]!.complementary = false;
+      repaired.add(i); repaired.add(i+1);
+    }
     // Last band cannot be linked downstream; clear stale flag if any.
     if (i === n - 1 && bands[i].linkedToNext) {
       setState("bands", i, "linkedToNext", false);
@@ -483,10 +490,81 @@ function pruneDisconnectedTrims() {
   }
 }
 
+/** Only the two ordered edges incident to a removed band can be joined.
+ * Keep the upper driver's HP to avoid extending it down into the missing band. */
+export function removalPlan(id: string) {
+  const i = bandIndex(id);
+  const [left, middle, right] = [state.bands[i-1], state.bands[i], state.bands[i+1]];
+  if (!left?.linkedToNext || !middle?.linkedToNext || !right) return null;
+  const lp = left.target.low_pass, hp = right.target.high_pass;
+  const lo = left.target.high_pass?.freq_hz ?? 0;
+  const hi = right.target.low_pass?.freq_hz ?? Infinity;
+  const hz = hp?.freq_hz ?? lp?.freq_hz ??
+    Math.round(Math.sqrt((lo || F_MIN_WORK) * Math.min(hi, F_MAX_WORK)));
+  const source = hp ?? lp ?? { ...DEFAULT_FILTER, freq_hz: hz };
+  const valid = hz > lo && hz < hi && hz >= F_MIN_WORK && hz <= F_MAX_WORK;
+  const next = { ...cloneFilterConfig(source), complementary: false };
+  delete next.nested;
+  const before = 'LP ' + (lp?.freq_hz ?? '—') + ' / HP ' + (hp?.freq_hz ?? '—');
+  const note = valid
+    ? before + ' → LP = HP ' + hz + ' Hz · ' + next.filter_type + ' × ' + next.order +
+      (hp ? ' (по ФВЧ верхней полосы / upper HP)' : lp ? ' (по ФНЧ / lower LP)' : ' (середина / midpoint)') +
+      (next.linear_phase ? ' · linear' : ' · minimum') + ' · 1 − H off'
+    : before + ' · Нет места для связанного раздела. Сначала разорвите связь / Unlink first.';
+  return {valid, note, lp: withCrossoverOf(lp ?? { ...DEFAULT_FILTER, freq_hz: hz }, next),
+    hp: hp ? next : { ...next, subsonic_protect: next.filter_type === "Gaussian" ? true : null }};
+}
+
+export function removalMessage(id: string, name: string) {
+  const plan = removalPlan(id);
+  return 'Удалить полосу «' + name + '»? / Delete band?' + (plan ? '\n' + plan.note : '');
+}
+
+export function complementIssues() {
+  const issues: {band_id:string; side:"lp"|"hp"; freq_hz:number; reason:string}[] = [];
+  state.bands.forEach((b,i) => {
+    for (const side of ["lp","hp"] as const) {
+      const left = side === "lp" ? i : i-1;
+      const section = side === "lp" ? b.target.low_pass : b.target.high_pass;
+      if (!section?.complementary) continue;
+      const mirror = side === "lp" ? state.bands[left+1]?.target.high_pass : state.bands[left]?.target.low_pass;
+      const reason = !state.bands[left]?.linkedToNext || !mirror ? "Нет связанной пары / missing link"
+        : mirror.complementary ? "Двойное вычитание / double subtraction"
+        : !section.linear_phase || !mirror.linear_phase ? "Нужна линейная фаза / linear phase required"
+        : !complementPartnerOk(section) || !complementPartnerOk(mirror) ? "Custom Q ≤ 0.708"
+        : section.freq_hz !== mirror.freq_hz || section.order !== mirror.order ||
+          (section.q ?? .707) !== (mirror.q ?? .707) ? "Разные параметры / frequency, order or Q mismatch" : "";
+      if (reason) issues.push({band_id:b.id, side, freq_hz:section.freq_hz, reason});
+    }
+  });
+  return issues;
+}
+
+export function repairMessage() {
+  return complementIssues().map(x => state.bands[bandIndex(x.band_id)].name + ' ' +
+    x.side.toUpperCase() + ' ' + x.freq_hz + ' Hz · ' + x.reason).join('\n') +
+    '\nОтключить только перечисленные 1 − H? Сумма может измениться. Файл останется без изменений до сохранения.' +
+    '\nDisable only these 1 − H flags? The sum may change. File unchanged until saved.';
+}
+
+export function repairComplements(stamp: string) {
+  const issues = complementIssues();
+  if (!issues.length || stamp !== geometryStamp() || !separateHistoryEdits()) return false;
+  pushHistory("Repair 1 − H");
+  batch(() => {
+    for (const x of issues)
+      setState("bands", bandIndex(x.band_id), "target", x.side === "lp" ? "low_pass" : "high_pass", "complementary", false);
+    markDirty();
+  });
+  return true;
+}
+
 export function removeBand(id: string) {
   if (state.bands.length <= 1) return; // нельзя удалить последнюю полосу
   const idx = bandIndex(id);
   if (idx < 0) return;
+  const plan = removalPlan(id);
+  if (plan && !plan.valid) return rejectEdit(plan.note);
   pushHistory("Remove band");
   parkHeavy(state.bands[idx]);
   const prev = captureLayout();
@@ -509,6 +587,12 @@ export function removeBand(id: string) {
       setState("geometry",undefined);
       if(remaining)setState("geometry",remaining);
     }
+    if (plan) {
+      setState("bands", idx-1, "target", "low_pass", null);
+      setState("bands", idx-1, "target", "low_pass", plan.lp);
+      setState("bands", idx, "target", "high_pass", null);
+      setState("bands", idx, "target", "high_pass", plan.hp);
+    }
     pruneDisconnectedTrims();
     // Если удалили активную полосу — переключаемся на первую
     if (state.activeBandId === id) {
@@ -518,7 +602,9 @@ export function removeBand(id: string) {
   // Очищаем снэпшоты удалённой полосы
   setFreqSnapshots(id, []);
   deletePlotSnapshotsForBand(id);
-  assignDefaultTargets(state.bands as BandState[], prev);
+  // Never re-split unrelated edges or re-enable intentionally absent sections
+  // when joining neighbours. Preserve the existing end-removal policy.
+  if (idx === 0 || idx === prev.n-1) assignDefaultTargets(state.bands as BandState[], prev);
   pruneParked();
   markDirty();
 }
@@ -601,12 +687,14 @@ export function moveBand(fromIdx: number, toIdx: number) {
   }
 
   for (let i = 0; i < n; i++) {
-    // Rebuild linked-connections: auto-link where LP[i] freq ≈ HP[i+1] freq (±1%)
+    // A near match is not a link. Preserve deliberate unlinking of surviving pairs.
     bands[i].linkedToNext = false;
     if (i < n - 1) {
       const lp = bands[i].target.low_pass;
       const hp = bands[i + 1].target.high_pass;
-      if (lp && hp && Math.abs(lp.freq_hz - hp.freq_hz) / lp.freq_hz < 0.01) {
+      const old = bandIndex(bands[i].id);
+      if (lp && hp && lp.freq_hz === hp.freq_hz &&
+          (state.bands[old+1]?.id !== bands[i+1].id || state.bands[old].linkedToNext)) {
         bands[i].linkedToNext = true;
       }
     }

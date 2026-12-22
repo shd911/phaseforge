@@ -38,6 +38,7 @@ import { peqDragging } from "./stores/bands";
 import FileMenu from "./components/FileMenu";
 import FrequencyPlot from "./components/FrequencyPlot";
 import ControlPanel from "./components/ControlPanel";
+import ComplementWarning from "./components/ComplementWarning";
 import BandTabs from "./components/BandTabs";
 import ProjectNameDialog from "./components/ProjectNameDialog";
 import UnsavedChangesDialog from "./components/UnsavedChangesDialog";
@@ -229,6 +230,7 @@ function App() {
 
       {/* Band Tabs */}
       <BandTabs />
+      <ComplementWarning />
 
       {/* Main content row: plots on the left, right panel on the right */}
       <div class="main-content-row">

@@ -1,4 +1,6 @@
-# PhaseForge Studio b174 · MCP на Mac
+# PhaseForge Studio b175 · MCP на Mac
+
+В b175 [удаление полосы и исправление 1 − H](API-v1.md#b175) доступны в окне Studio, API и MCP.
 
 В b174 [пресеты, разделы и кривые](API-v1.md#b174) используют общий редактор Studio и API. Протокол отдельного агента остаётся b173.
 

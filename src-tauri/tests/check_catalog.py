@@ -19,7 +19,7 @@ for line in Path(sys.argv[1]).read_text().splitlines():
     if "PF_DISK export_fir_wav" in line:
         disk += 1
         rates.add(int(line.split("PF_DISK export_fir_wav ",1)[1].split()[1]))
-for name in ("crossover_edit", "bands_edit", "project_save", "preview_apply"):
+for name in ("crossover_edit", "crossover_repair", "bands_edit", "project_save", "preview_apply"):
     if name not in errors:
         raise SystemExit(f"Missing explicit refusal: {name}")
 if seen != expected or disk != 8 or rates != {48000, 96000}:

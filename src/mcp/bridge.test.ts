@@ -268,8 +268,12 @@ it.each(["hp","lp"])("clears detached %s complements on move and deletion, prese
   H.undo();
   expect(read()?.complementary).toBe(true);
   vi.mocked(ask).mockResolvedValueOnce(true);
+  // Removing the middle band joins two linked edges at the surviving HP.
+  const upper=B.appState.bands[2].target.high_pass!;
+  const expected=side==="hp"?{freq_hz:3333,filter_type:"Custom",q:.707}:
+    {freq_hz:upper.freq_hz,filter_type:upper.filter_type,q:upper.q,order:upper.order,linear_phase:upper.linear_phase};
   await write("band_remove",{band_id:side==="hp"?a:b});
-  expect(read()).toMatchObject({freq_hz:3333,filter_type:"Custom",q:.707,complementary:false});
+  expect(read()).toMatchObject({...expected,complementary:false});
 });
 
 it.each(["lp","hp"])("edits a lone linked %s and restores the opposite section explicitly",async side=>{
@@ -308,4 +312,38 @@ it.each(["lp","hp"])("edits a lone linked %s and restores the opposite section e
   await other({remove:true});
   expect(pair()[idx]?.complementary).toBe(false);expect(pair()[1-idx]).toBeNull();
   expect(B.appState.bands[0].linkedToNext).toBe(true);
+});
+
+it("reports incompatible 1 − H and repairs only with current edit rights and confirmation",async()=>{
+  const bands=[1,2,3].map(B.createBand);
+  const f={filter_type:"Custom" as const,q:.6,shape:null,order:4,freq_hz:300,linear_phase:true};
+  bands[0].linkedToNext=bands[1].linkedToNext=true;
+  bands[0].target.low_pass={...f,complementary:true};
+  bands[1].target.high_pass={...f};
+  bands[1].target.low_pass={...f,freq_hz:3000,complementary:true};
+  bands[2].target.high_pass={...f,freq_hz:3000,q:.8};
+  B.resetAppState({...B.appState,bands,activeBandId:bands[0].id,nextBandNum:4});
+  const before=JSON.stringify(B.appState.bands);
+  const issues=async()=>(await call("project_get")).complement_issues;
+  const repair=()=>write("crossover_repair",{});
+  setAccess("read");
+  expect(await issues()).toEqual([{band_id:bands[1].id,side:"lp",freq_hz:3000,reason:"Custom Q ≤ 0.708"}]);
+  await expect(repair()).rejects.toThrow(/read-only/);
+  setAccess("edit");
+  await expect(write("crossover_repair",{revision:"old"})).rejects.toThrow(/Stale/);
+  vi.mocked(ask).mockResolvedValueOnce(false);
+  await expect(repair()).rejects.toThrow(/declined/);
+  vi.mocked(ask).mockImplementationOnce(async()=>{setAccess("read");return true});
+  await expect(repair()).rejects.toThrow(/disabled|stale/);
+  setAccess("edit");
+  expect(JSON.stringify(B.appState.bands)).toEqual(before);
+  expect(B.isDirty()).toBe(false);expect(H.canUndo()).toBe(false);
+  vi.mocked(ask).mockResolvedValueOnce(true);
+  await repair();
+  expect(await issues()).toEqual([]);
+  expect(B.appState.bands[0].target.low_pass?.complementary).toBe(true);
+  expect(B.appState.bands[1].target.low_pass?.complementary).toBe(false);
+  expect(B.isDirty()).toBe(true);
+  await expect(repair()).rejects.toThrow(/No incompatible/);
+  H.undo();expect(JSON.stringify(B.appState.bands)).toEqual(before);
 });

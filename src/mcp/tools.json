@@ -122,7 +122,7 @@
   },
   {
     "name": "project_get",
-    "description": "Get live unsaved project, band IDs in signal order, HP/LP, PEQ with peq_severity (critical, review, notice) and peq_changes (before, after), phase trims, timing, FIR and optimizer settings. Delays in ms. Includes each band's saved REW UUIDs, roles, raw timing metadata and timing warnings.",
+    "description": "Get live unsaved project, band IDs in signal order, HP/LP, PEQ with peq_severity (critical, review, notice) and peq_changes (before, after), phase trims, timing, FIR and optimizer settings. Delays in ms. Includes each band's saved REW UUIDs, roles, raw timing metadata and timing warnings. Includes complement_issues for crossover_repair. No implicit edits.",
     "inputSchema": {
       "type": "object",
       "properties": {},
@@ -297,6 +297,37 @@
               "corners"
             ]
           }
+        },
+        "complement_issues": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "band_id": {
+                "type": "string"
+              },
+              "side": {
+                "type": "string",
+                "enum": [
+                  "hp",
+                  "lp"
+                ]
+              },
+              "freq_hz": {
+                "type": "number"
+              },
+              "reason": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "band_id",
+              "side",
+              "freq_hz",
+              "reason"
+            ],
+            "additionalProperties": false
+          }
         }
       },
       "required": [
@@ -314,7 +345,8 @@
         "geometry",
         "has_photo",
         "timing_warnings",
-        "bands"
+        "bands",
+        "complement_issues"
       ]
     }
   },
@@ -3223,7 +3255,7 @@
   },
   {
     "name": "band_remove",
-    "description": "Remove one band with local confirmation. Undo supported.",
+    "description": "Remove one band with local confirmation. Undo supported. Between two links, preserve upper HP and mirror it to lower LP. Review frequencies locally.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -3242,6 +3274,214 @@
       "required": [
         "revision",
         "band_id"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "openWorldHint": false
+    },
+    "outputSchema": {
+      "type": "object",
+      "properties": {
+        "revision": {
+          "type": "string"
+        },
+        "name": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "dirty": {
+          "type": "boolean"
+        },
+        "active_band_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "tab": {
+          "type": "string"
+        },
+        "can_undo": {
+          "type": "boolean"
+        },
+        "can_redo": {
+          "type": "boolean"
+        },
+        "settings": {
+          "type": "object"
+        },
+        "setup": {
+          "type": "object"
+        },
+        "room": {
+          "anyOf": [
+            {
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "hqp": {
+          "anyOf": [
+            {
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "geometry": {
+          "anyOf": [
+            {
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "has_photo": {
+          "type": "boolean"
+        },
+        "timing_warnings": {
+          "type": "array"
+        },
+        "bands": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              },
+              "index": {
+                "type": "integer"
+              },
+              "delay_ms": {
+                "type": "number"
+              },
+              "inverted": {
+                "type": "boolean"
+              },
+              "target_enabled": {
+                "type": "boolean"
+              },
+              "target": {
+                "type": "object"
+              },
+              "peq": {
+                "type": "array"
+              }
+            },
+            "required": [
+              "id",
+              "name",
+              "index",
+              "delay_ms",
+              "inverted",
+              "target_enabled",
+              "target",
+              "peq"
+            ]
+          }
+        },
+        "speaker_photos": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "side": {
+                "type": "string",
+                "enum": [
+                  "L",
+                  "R"
+                ]
+              },
+              "reference": {
+                "type": "boolean"
+              },
+              "calibrated": {
+                "type": "boolean"
+              },
+              "corners": {
+                "anyOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "type": "array",
+                    "items": {
+                      "type": "array",
+                      "items": {
+                        "type": "number"
+                      }
+                    }
+                  }
+                ]
+              }
+            },
+            "required": [
+              "side",
+              "reference",
+              "calibrated",
+              "corners"
+            ]
+          }
+        }
+      },
+      "required": [
+        "revision",
+        "name",
+        "dirty",
+        "active_band_id",
+        "tab",
+        "can_undo",
+        "can_redo",
+        "settings",
+        "setup",
+        "room",
+        "hqp",
+        "geometry",
+        "has_photo",
+        "timing_warnings",
+        "bands"
+      ]
+    }
+  },
+  {
+    "name": "crossover_repair",
+    "description": "Disable only incompatible 1 − H flags listed by project_get after local confirmation. Undoable, no save.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "revision": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "description": "Opaque revision from project_get or last result."
+        }
+      },
+      "required": [
+        "revision"
       ],
       "additionalProperties": false
     },
@@ -3700,7 +3940,11 @@
               },
               "preset": {
                 "type": "string",
-                "enum": ["flat", "harman", "bk"],
+                "enum": [
+                  "flat",
+                  "harman",
+                  "bk"
+                ],
                 "description": "Studio tilt and shelves preset. Cannot combine with manual tilt or shelves."
               },
               "tilt_db_oct": {
