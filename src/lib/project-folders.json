@@ -1,0 +1,8 @@
+[
+  {"dir":"plan","ru":"План, CAD, фото и обмеры","en":"Layout, CAD, photos and dimensions"},
+  {"dir":"inbox","ru":"Замеры REW, MDAT, TXT и FRD","en":"REW measurements, MDAT, TXT and FRD"},
+  {"dir":"BEM","ru":"Модель АС и направленность","en":"Speaker model and directivity"},
+  {"dir":"FDTD","ru":"Модель комнаты и сравнения","en":"Room model and comparisons"},
+  {"dir":"target","ru":"Целевые кривые","en":"Target curves"},
+  {"dir":"export","ru":"Готовые фильтры","en":"Exported filters"}
+]

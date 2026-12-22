@@ -1,4 +1,9 @@
 import { createSignal, createEffect, createMemo, onCleanup, untrack, Show } from "solid-js";
+import PeqChangeList from "./PeqChangeList";
+import { section, selectSection, openFit, openRew } from "../stores/studio";
+import { historyGroup, separateHistoryEdits } from "../stores/history";
+import { rewStamp } from "../lib/rew";
+import { ask as askClear } from "@tauri-apps/plugin-dialog";
 import { unwrap } from "solid-js/store";
 import type { FilterType, FilterConfig, ShelfConfig, PeqBand, PeqFilterType } from "../lib/types";
 import { hasNestableRun, isNestedCrossoverMode, type NestedCrossoverMode } from "../lib/nested-crossovers";
@@ -62,7 +67,7 @@ import {
   peqDirectHigh, setPeqDirectHigh,
   computing, peqError, maxErr, iters,
   peqRangeFor, formatFreq,
-  handleOptimizePeq, handleClearPeq, peqStale, peqStaleReason,
+  handleClearPeq, peqStale,
 } from "../stores/peq-optimize";
 import { showToast } from "../lib/toast";
 import { L, plural } from "../lib/i18n";
@@ -205,12 +210,25 @@ function fmtRingMs(ms: number | null): string {
 
 export default function ControlPanel(props: { rightPanel?: boolean }) {
   if (!props.rightPanel) return null;
+  createEffect(()=>{
+    const tab=section(),id=appState.activeBandId;
+    queueMicrotask(()=>{const panel=document.querySelector(".right-panel");if(panel&&section()===tab&&id===appState.activeBandId)panel.scrollTop=0;});
+  });
+  createEffect(()=>{
+    const sel=selectedPeqIdx();
+    if(sel!=null && section()==="peq") requestAnimationFrame(()=>document.querySelector<HTMLElement>(".peq-row-selected")?.scrollIntoView?.({block:"nearest"}));
+  });
 
   return (
     <div class="right-panel-content">
-      <MeasurementSection />
-      <TargetSection />
-      <PeqSection />
+      <nav class="studio-tabs" aria-label={L("Настройки полосы","Band settings")}>
+        <button aria-pressed={section()==="measurement"} onClick={()=>selectSection("measurement")}>{L("Замер","Input")}</button>
+        <button aria-pressed={section()==="target"} onClick={()=>selectSection("target")}>{L("Цель и разделы","Target & XO")}</button>
+        <button aria-pressed={section()==="peq"} onClick={()=>selectSection("peq")}>PEQ {activeBand()?.peqBands.filter(p=>p.enabled).length??0}</button>
+      </nav>
+      <div hidden={section()!=="measurement"}><MeasurementSection /></div>
+      <div hidden={section()!=="target"}><TargetSection /></div>
+      <div hidden={section()!=="peq"}><PeqSection /></div>
     </div>
   );
 }
@@ -265,6 +283,10 @@ function MeasurementSection() {
           </div>
 
           <div class="rp-section-body">
+            <button class="tb-btn rew-entry" disabled={computing()} onClick={()=>openRew(b().id)}>
+              <span>{L("Замеры из REW","REW measurements")}</span>
+              <span>{b().rew?.length||""} ›</span>
+            </button>
             <Show when={m()} fallback={
               <div class="meas-empty-card">{L("Нет замера — расчёт по целевой кривой", "No measurement — target-only design")}</div>
             }>
@@ -278,7 +300,16 @@ function MeasurementSection() {
                     <button
                       type="button"
                       class="meas-clear-btn"
-                      onClick={() => clearBandMeasurement(b().id)}
+                      onClick={async () => {
+                        const id=b().id, count=b().rew?.length, stamp=rewStamp();
+                        if (!count) return clearBandMeasurement(id);
+                        const ok=await askClear(L(
+                          `Убрать основной замер и весь набор REW из полосы «${b().name}»? Замеров REW в наборе — ${count}. В самом REW они останутся.`,
+                          `Clear the primary and all ${count} REW traces from “${b().name}”? REW will keep its copies.`
+                        ),{kind:"warning"});
+                        if (ok && stamp===rewStamp() && band()?.id===id && separateHistoryEdits())
+                          historyGroup("REW measurements",()=>clearBandMeasurement(id));
+                      }}
                       aria-label={L("Убрать замер из полосы", "Clear band measurement")}
                       title={L("Убрать замер из полосы", "Clear band measurement")}
                     >×</button>
@@ -304,7 +335,7 @@ function MeasurementSection() {
                             });
                           }}
                         />
-                        <span>{L("Задержка", "Delay")} {((s()?.delay_seconds ?? 0) * 1000).toFixed(2)} {L("мс", "ms")}</span>
+                        <span>{L("Вычесть время пролёта", "Remove flight time")} {((s()?.delay_seconds ?? 0) * 1000).toFixed(3)} {L("мс", "ms")}</span>
                       </label>
                     </Show>
                     <button
@@ -400,7 +431,7 @@ function TargetSection() {
               class="tb-btn tb-btn-sm"
               onClick={handleExportTarget}
               title={L("Сохранить кривую цели в текстовый файл REW (.txt)", "Save the target curve to a REW text file (.txt)")}
-            >{L("Экспорт .txt", "Export .txt")}</button>
+            >{L("Цель .txt", "Target .txt")}</button>
             <button
               type="button"
               class={`fb-toggle ${enabled() ? "on" : ""}`}
@@ -691,7 +722,7 @@ export function NestedCrossoversToggle(props: { showWarning?: boolean; compact?:
         onClick={toggle}
       >
         <span class={`fb-check-box ${nestedCrossovers() ? "checked" : ""}`} />
-        <span class="fb-check-label">{props.compact ? L("Вложенные", "Nested") : L("Вложенные разделы", "Nested crossovers")}</span>
+        <span class="fb-check-label">{props.compact ? L("Влож. DSP", "Nest DSP") : L("Применять вложенные фильтры", "Apply nested filters")}</span>
       </span>
       <select
         class="nested-xo-mode-select"
@@ -1010,10 +1041,10 @@ function FilterBlock(props: FilterBlockProps) {
             const m = preRingMargin(r, preRingPeakSpl());
             if (!m) return <div class="fb-prering fb-prering-idle">{"\u00A0"}</div>;
             return (
-              <div
-                class={`fb-prering ${m.verdict}`}
+              <details class="studio-margin">
+                <summary class={`fb-prering ${m.verdict}`}
                 title={`${preRingLabel(m)}\n${preRingTitle(m, r, preRingPeakSpl())}`}
-              >{preRingLabel(m)}</div>
+              >{"▸ "+L("Предзвон · ","Pre-ring · ")+(m.edgeMs==null?"—":(m.m2< -60?"< −60":m.m2.toFixed(1))+" dB"+(m.unvalidated?" *":""))}</summary><div>{preRingLabel(m)}<br/>{preRingTitle(m,r,preRingPeakSpl())}</div></details>
             );
           })()}
         </div>
@@ -1224,32 +1255,20 @@ function PeqSection() {
               title={LT_TITLE()}
               aria-label={L("Добавить трансформацию Линквица", "Add Linkwitz transform")}
             >+ LT</button>
-            <button
-              type="button"
-              class="tb-btn tb-btn-sm"
-              disabled={peqBands().length === 0}
-              onClick={() => { setPendingPeqIdx(null); handleClearPeq(); }}
-              title={L("Удалить все фильтры PEQ этой полосы", "Clear all PEQ filters on this band")}
-            >{L("Очистить", "Clear")}</button>
+            <details class="studio-more"><summary aria-label={L("Действия PEQ","PEQ actions")}>•••</summary>
+              <button type="button" class="tb-btn" disabled={!peqBands().length} onClick={async e=>{
+                e.currentTarget.closest("details")!.open=false;
+                const id=band()?.id;
+                if(await askClear(L(`Удалить все фильтры PEQ этой полосы (${peqBands().length})?`,`Delete all PEQ filters in this band (${peqBands().length})?`),{kind:"warning"})&&band()?.id===id){setPendingPeqIdx(null);handleClearPeq();}
+              }}>{L("Очистить PEQ полосы…","Clear band PEQ…")}</button>
+            </details>
           </div>
         </Show>
       </div>
 
       <div class="rp-section-body peq-tab-content">
         <Show when={isStale()}>
-          <div class="peq-stale-banner">
-            <span>{L("⚠ PEQ устарел: ", "⚠ PEQ stale: ")}{peqStaleReason(band()!) ?? L("цель изменена", "target changed")}{L(" после последней оптимизации", " since last optimization")}</span>
-            <span style={{ display: "flex", gap: "var(--space-xs)", "justify-content": "flex-end", "flex-wrap": "wrap" }}>
-              <button
-                class="tb-btn tb-btn-sm"
-                onClick={() => { setPendingPeqIdx(null); handleOptimizePeq(); }}
-                disabled={computing() || !band()?.measurement}
-              >{L("Переоптимизировать", "Re-optimize")}</button>
-              <button class="tb-btn tb-btn-sm" onClick={() => { setPendingPeqIdx(null); handleClearPeq(); }}>
-                {L("Очистить", "Clear")}
-              </button>
-            </span>
-          </div>
+          <PeqChangeList band={band()!} expanded />
         </Show>
 
         {/* Optimizer controls (only when band has a measurement) */}
@@ -1258,12 +1277,12 @@ function PeqSection() {
             <button
               type="button"
               class="tb-btn primary peq-opt-main-btn"
-              onClick={() => { setPendingPeqIdx(null); handleOptimizePeq(); }}
+              onClick={() => { setPendingPeqIdx(null); openFit({id:band()?.id}); }}
               disabled={computing()}
               aria-busy={computing()}
             >
               <span class="btn-label-stack">
-                <span classList={{ "btn-label-off": computing() }}>{L("Оптимизировать полосу", "Optimize band")}</span>
+                <span classList={{ "btn-label-off": computing() }}>{L("Подобрать PEQ полосы…", "Fit band PEQ…")}</span>
                 <span classList={{ "btn-label-off": !computing() }}>{L("Оптимизация…", "Optimizing…")}</span>
               </span>
             </button>
@@ -1300,12 +1319,12 @@ function PeqSection() {
                 <div class="fb-row"><label class="fb-label fb-label-wide" title={L("Подъём PEQ только там, где цель не ниже опорного уровня на столько дБ; глубже — только подавление (0 — без ограничения)", "PEQ boosts only where the target is within this many dB of the reference; deeper — cuts only (0 — no limit)")}>{L("Подъём до, дБ", "Boost within, dB")}</label><NumberInput value={peqBoostFloor()} onChange={setPeqBoostFloor} min={0} max={120} step={1} precision={0} label={L("Подъём до, дБ", "Boost within, dB")} /></div>
                 <div class="fb-row">
                   <label class="fb-label fb-label-wide">{L("Замер", "Measurement")}</label>
-                  <span class="fb-checkbox" style={{ "margin-left": 0 }} title={L("Подгонять PEQ по сглаженному замеру (1/6 окт. ниже 100 Гц, 1/3 выше) — не гнаться за мелкими пульсациями от отражений", "Fit PEQ to the smoothed measurement (1/6 oct below 100 Hz, 1/3 above) — ignore small reflection ripple")}
+                  <span class="fb-checkbox" style={{ "margin-left": 0 }} title={L("Подбор по сглаженной АЧХ. Ниже 100 Гц — 1/6 октавы, от 100 Гц — 1/3. Отражения не удаляются.", "Fit the smoothed magnitude (1/6 octave below 100 Hz, 1/3 above). Reflections are not removed.")}
                     role="checkbox" tabIndex={0} aria-checked={peqSmoothFit()}
                     onKeyDown={checkboxKeys(() => setPeqSmoothFit(!peqSmoothFit()))}
                     onClick={() => setPeqSmoothFit(!peqSmoothFit())}>
                     <span class={`fb-check-box ${peqSmoothFit() ? "checked" : ""}`} />
-                    <span class="fb-check-label">{L("Без отражений", "No reflections")}</span>
+                    <span class="fb-check-label">{L("Сгладить АЧХ", "Smooth response")}</span>
                   </span>
                 </div>
                 <div class="fb-row">

@@ -134,3 +134,17 @@ describe("delay convention migration", () => {
     expect(announced()).toBe(true);
   });
 });
+
+it("copies user-selected plan materials only after creating the new project",async()=>{
+  setIsDirty(false);
+  const p=newProject();await Promise.resolve();
+  resolvePrompt({name:"New",bandCount:2,planFiles:["/src/site.step","/src/layout.jpg"]});
+  await p;
+  expect(calls.filter(x=>x.cmd==="add_plan_file").map(x=>x.args.sourcePath)).toEqual(["/src/site.step","/src/layout.jpg"]);
+  expect(calls.findIndex(x=>x.cmd==="add_plan_file")).toBeGreaterThan(calls.findIndex(x=>x.cmd==="save_project"));
+});
+it("Save As includes plan, BEM, FDTD and measurement subtrees, not external player presets",async()=>{
+  setProjectDir("/old");setProjectName("Old");setCurrentProjectPath("/old/Old.pfproj");
+  const p=saveProjectAs(); resolvePrompt({name:"New",bandCount:2}); await p;
+  expect(calls.filter(x=>x.cmd==="copy_dir_contents").map(x=>x.args.sourceDir)).toEqual(["/old/plan","/old/inbox","/old/BEM","/old/FDTD","/old/target","/old/export"]);
+});

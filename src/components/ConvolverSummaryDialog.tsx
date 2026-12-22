@@ -1,7 +1,7 @@
 import { createEffect, createSignal, For, onCleanup, Show } from "solid-js";
 import Modal from "./Modal";
 import {
-  appState,
+  appState, activeBand,
   bandsVersion,
   exportSampleRate,
   exportTaps,
@@ -17,7 +17,8 @@ import {
   setPlotTab,
   type BandState,
 } from "../stores/bands";
-import { peqStale } from "../stores/peq-optimize";
+import PeqChangeList from "./PeqChangeList";
+import { peqStale, peqWarning } from "../stores/peq-optimize";
 import {
   computeConvolverSummary,
   exportAllBandsWav,
@@ -34,7 +35,10 @@ import { L, lang, plural } from "../lib/i18n";
 
 const [visible, setVisible] = createSignal(false);
 
-export function openConvolverSummary() {
+const [single, setSingle]=createSignal(false);
+const scope=()=>appState.bands.filter(b=>!single()||b.id===appState.activeBandId);
+export function openConvolverSummary(one=false) {
+  setSingle(one&&!!activeBand());
   setVisible(true);
 }
 function closeConvolverSummary() {
@@ -70,13 +74,15 @@ export default function ConvolverSummaryDialog() {
 
     if (evalTimer) clearTimeout(evalTimer);
     const gen = ++evalGen;
+    const selected=scope();
+    setSummary(null);setCopied(false);
     setLoading(true);
     setError(null);
     setSavedDir(null);
     evalTimer = setTimeout(() => {
       evalTimer = null;
       if (gen !== evalGen || !visible()) return;
-      void computeConvolverSummary(appState.bands as BandState[], { staleOf: peqStale })
+      void computeConvolverSummary(selected, { staleOf: peqWarning })
         .then((res) => {
           if (gen !== evalGen) return;
           setSummary(res);
@@ -93,17 +99,15 @@ export default function ConvolverSummaryDialog() {
 
   async function handleExportAll() {
     if (exporting()) return;
-    const staleNames = appState.bands
-      .filter((b) => b.targetEnabled && peqStale(b))
-      .map((b) => b.name);
-    if (staleNames.length > 0) {
-      const proceed = await showStaleConfirmDialog(staleNames);
+    const changed = scope().filter((b) => b.targetEnabled && peqStale(b));
+    if (changed.length > 0) {
+      const proceed = await showStaleConfirmDialog(changed);
       if (!proceed) return;
     }
     setExporting(true);
     setError(null);
     try {
-      const res = await exportAllBandsWav(appState.bands as BandState[], { staleOf: peqStale });
+      const res = await exportAllBandsWav(scope(), { staleOf: peqWarning });
       if (res) {
         setSummary(res.summary);
         setSavedDir(res.dir);
@@ -167,12 +171,12 @@ export default function ConvolverSummaryDialog() {
         dialogClass="pn-dialog conv-dlg"
         dialogStyle={{ "min-width": "760px", "max-width": "min(1060px, 95vw)" }}
         titleId="conv-dlg-title"
-        onEscape={closeConvolverSummary}
+        onEscape={()=>{if(!exporting())closeConvolverSummary()}}
       >
         <div class="conv-dlg-header">
           <div>
             <div class="pn-title" id="conv-dlg-title" style={{ "margin-bottom": "4px" }}>
-              {L("Сводка для конвольвера и пакетный экспорт WAV", "Convolver summary & batch WAV export")}
+              {L("Экспорт WAV", "WAV export")}
             </div>
             <Show when={summary()}>
               {(s) => (
@@ -193,18 +197,25 @@ export default function ConvolverSummaryDialog() {
           <button
             type="button"
             class="tb-btn tb-btn-sm"
-            onClick={openFirSettings}
+            disabled={exporting()} onClick={openFirSettings}
             title={L("Изменить частоту дискретизации, длину фильтра или окно", "Change sample rate, taps, or window")}
           >{L("Формат FIR…", "FIR format…")}</button>
         </div>
 
+        <Show when={activeBand()}>
+          <div class="studio-actions">
+            <button class="tb-btn" classList={{active:single()}} disabled={exporting()} onClick={()=>setSingle(true)}>{activeBand()?.name}</button>
+            <button class="tb-btn" classList={{active:!single()}} disabled={exporting()} onClick={()=>setSingle(false)}>{L("Все полосы","All bands")}</button>
+          </div>
+        </Show>
         <div class="conv-dlg-note">
           {L(
-            "В каждый WAV уже записана индивидуальная нормировка под 0 дБ и полярность полосы (NOR / _INV). Межполосный уровень (дБ) и суммарную задержку (мс) задайте в конвольвере (HQPlayer, CamillaDSP, Roon).",
-            "Each WAV already carries its 0 dB peak normalization and band polarity (NOR / _INV). Enter the inter-band Host Gain (dB) and total Convolver Delay (ms) in your convolver (HQPlayer, CamillaDSP, Roon).",
+            "WAV уже содержит полярность и индивидуальную нормировку. В хосте задайте задержки. Уровни взяты из целей, проверьте баланс каналов по замеру.",
+            "Polarity and individual normalization are in the WAV. Enter delays in the host. Gains are target values. Verify levels by measurement.",
           )}
         </div>
 
+        <For each={scope().filter(b=>b.targetEnabled)}>{b=><PeqChangeList band={b} named />}</For>
         <Show when={savedDir()}>
           {(dir) => (
             <div class="conv-dlg-saved">
@@ -218,7 +229,7 @@ export default function ConvolverSummaryDialog() {
         </Show>
 
         <Show when={loading() && !summary()}>
-          <div class="conv-dlg-loading">{L("Расчёт FIR для всех полос…", "Evaluating FIR for all bands…")}</div>
+          <div class="conv-dlg-loading">{L("Расчёт FIR…", "Evaluating FIR…")}</div>
         </Show>
 
         <Show when={summary()}>
@@ -233,77 +244,34 @@ export default function ConvolverSummaryDialog() {
               <Show when={s().rows.length > 0}>
                 <div class="conv-table-wrap">
                   <table class="conv-table">
-                    <thead>
-                      <tr>
-                        <th>{L("Полоса", "Band")}</th>
-                        <th>{L("Файл WAV", "WAV file")}</th>
-                        <th>{L("Уровень в хосте", "Host gain")}</th>
-                        <th>{L("Задержка в конвольвер", "Convolver delay")}</th>
-                        <th>{L("Полярность", "Polarity")}</th>
-                        <th>{L("Маршрут", "Route")}</th>
-                        <th>{L("Фон до пика", "Pre-peak floor")}</th>
-                        <th>{L("Ошибка АЧХ", "Mag error")}</th>
-                        <th>{L("Статус", "Status")}</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      <For each={s().rows}>
-                        {(row) => (
-                          <tr>
-                            <td>
-                              <button
-                                type="button"
-                                class="conv-band-link"
-                                onClick={() => jumpToBandExport(row)}
-                                title={L("Открыть вкладку Export этой полосы", "Open this band's Export tab")}
-                              >
-                                <span class="ss-dot" style={{ background: row.bandColor }} />
-                                <span>{row.bandName}</span>
-                              </button>
-                            </td>
-                            <td class="conv-mono conv-file" title={row.savedPath ?? row.fileName}>
-                              {row.savedPath ? "✓ " : ""}{row.fileName}
-                            </td>
-                            <td class="conv-mono conv-strong">{fmtSignedDb(row.hostLevelDb)}</td>
-                            <td
-                              class="conv-mono conv-strong"
-                              title={row.shortfallDelayMs >= 0.01
-                                ? L(
-                                    `Выравнивание ${row.alignmentDelayMs.toFixed(2)} мс + компенсация хвоста WAV ${row.shortfallDelayMs.toFixed(2)} мс`,
-                                    `Alignment ${row.alignmentDelayMs.toFixed(2)} ms + WAV tail shortfall ${row.shortfallDelayMs.toFixed(2)} ms`,
-                                  )
-                                : L("Задержка выравнивания полосы для ввода в конвольвер", "Band alignment delay to enter in the convolver")}
-                            >
-                              {row.convolverDelayMs.toFixed(2)} {L("мс", "ms")}
-                              <Show when={row.shortfallDelayMs >= 0.01}>
-                                <span class="conv-shortfall"> (+{row.shortfallDelayMs.toFixed(2)})</span>
-                              </Show>
-                            </td>
-                            <td class="conv-mono">
-                              <span class={row.invertedInWav ? "conv-inv-tag" : "conv-nor-tag"}>
-                                {row.invertedInWav ? L("INV в WAV", "INV in WAV") : "NOR"}
-                              </span>
-                            </td>
-                            <td class="conv-mono conv-muted" title={localizePhaseLabel(row.phaseLabel)}>
-                              {row.routeLabel} · {localizePhaseLabel(row.phaseLabel)}
-                            </td>
-                            <td class="conv-mono" style={{ color: floorColor(row.floorDb) }}>
-                              {fmtFloor(row.floorDb)}
-                            </td>
-                            <td class="conv-mono" style={{ color: errColor(row.maxMagErrDb) }}>
-                              {row.maxMagErrDb.toFixed(2)} {L("дБ", "dB")}
-                            </td>
-                            <td>
-                              <Show when={row.warnings.length > 0} fallback={<span class="conv-ok">OK</span>}>
-                                <span class="conv-warn" title={row.warnings.join("\n")}>
-                                  ⚠ {row.warnings.length}
-                                </span>
-                              </Show>
-                            </td>
-                          </tr>
-                        )}
-                      </For>
-                    </tbody>
+                    <thead><tr>
+                      <th>{L("Полоса и файл","Band and file")}</th>
+                      <th>{L("Хост","Host gain")}</th><th>{L("Итого в хост","Total delay")}</th>
+                      <th>{L("Полярность WAV","WAV polarity")}</th><th>{L("Контроль","Checks")}</th>
+                    </tr></thead>
+                    <tbody><For each={s().rows}>{row=>{
+                      const [details,toggle]=createSignal(false);
+                      return <>
+                        <tr>
+                          <td><button class="conv-band-link" disabled={exporting()} onClick={()=>jumpToBandExport(row)}><span class="ss-dot" style={{background:row.bandColor}}/>{row.bandName} ›</button>
+                          <div class="studio-file" title={row.savedPath??row.fileName}>{row.fileName}</div></td>
+                          <td class="conv-mono conv-strong">{fmtSignedDb(row.hostLevelDb)}</td>
+                          <td class="conv-mono conv-strong">{row.convolverDelayMs.toFixed(3)} {L("мс","ms")}{row.shortfallDelayMs>=.0005?" *":""}</td>
+                          <td>{row.invertedInWav?"INV":"NOR"}</td>
+                          <td><button class="tb-btn" classList={{"studio-warning":!!row.warnings.length||row.maxMagErrDb>1.5||row.floorDb==null||row.floorDb>FLOOR_BAD_DB}} aria-expanded={details()} onClick={()=>toggle(!details())}>
+                            {row.warnings.length?"⚠ "+row.warnings.length:L("Детали","Details")} {details()?"▴":"▾"}</button></td>
+                        </tr>
+                        <Show when={details()}>
+                          <tr><td colspan={5}><div class="studio-details">
+                            {row.routeLabel} · {localizePhaseLabel(row.phaseLabel)} · {L("Нормировка","Normalization")} {fmtSignedDb(row.fileNormDb)}
+                            <span style={{color:floorColor(row.floorDb)}}>{L("Фон до пика","Pre-floor")} {fmtFloor(row.floorDb)}</span>
+                            <span style={{color:errColor(row.maxMagErrDb)}}>{L("Ошибка АЧХ","Magnitude error")} {row.maxMagErrDb.toFixed(3)} dB</span>
+                            <span>{L("Задержка + компенсация хвоста","Delay + tail compensation")} {row.alignmentDelayMs.toFixed(3)} + {row.shortfallDelayMs.toFixed(3)} ms</span>
+                            <For each={row.warnings}>{w=><div class="studio-warning">{w}</div>}</For>
+                          </div></td></tr>
+                        </Show>
+                      </>
+                    }}</For></tbody>
                   </table>
                 </div>
               </Show>
@@ -328,7 +296,7 @@ export default function ConvolverSummaryDialog() {
             {copied() ? L("Скопировано ✓", "Copied ✓") : L("Копировать таблицу", "Copy table")}
           </button>
           <div class="conv-dlg-footer-right">
-            <button type="button" class="dlg-btn" onClick={closeConvolverSummary}>
+            <button type="button" class="dlg-btn" disabled={exporting()} onClick={closeConvolverSummary}>
               {L("Закрыть", "Close")}
             </button>
             <button
@@ -339,7 +307,7 @@ export default function ConvolverSummaryDialog() {
             >
               {exporting()
                 ? L("Экспорт…", "Exporting…")
-                : L("Экспортировать все WAV в папку…", "Export all WAVs to folder…")}
+                : L(`Сохранить ${summary()?.rows.length??0} WAV…`, `Save ${summary()?.rows.length??0} WAV…`)}
             </button>
           </div>
         </div>

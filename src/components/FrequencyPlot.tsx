@@ -1,3 +1,5 @@
+import {phaseRequest,displayRequest,bindPlot} from "../lib/plot-controls";
+import { irGroupToggle } from "../lib/ir-visibility";
 import { createEffect, createSignal, onCleanup, onMount, For, Index, Show, untrack } from "solid-js";
 import { createStore } from "solid-js/store";
 import uPlot from "uplot";
@@ -7,16 +9,13 @@ import type { PeqBand, WindowType } from "../lib/types";
 import { appState, activeBand, isSum, plotTab, setPlotTab, selectedPeqIdx, setSelectedPeqIdx, setBandLowPass, addPeqBand, exportHybridPhase, freqSnapshots, setFreqSnapshots, peqDragging, setPeqDragging, updatePeqBand, commitPeqBand, bandsVersion, exportSampleRate, setExportSampleRate, exportTaps, setExportTaps, exportWindow, setExportWindow, firIterations, firFreqWeighting, firNarrowbandLimit, firNbSmoothingOct, firNbMaxExcess, firMaxBoost, firNoiseFloor, exportMetrics, setExportMetrics, plotSnapshots, addPlotSnapshot, clearPlotSnapshots, setBandSmoothing, beginInteraction, commitInteraction, needAutoFit, setNeedAutoFit } from "../stores/bands";
 import type { SmoothingMode, BandState } from "../stores/bands";
 import { computeFloorBounce } from "../lib/floor-bounce";
-import { exportBandWav, firExportRequest } from "../lib/fir-export";
+import { firExportRequest } from "../lib/fir-export";
 import { STANDARD_SAMPLE_RATES, STANDARD_TAPS, F_MIN_WORK, F_MAX_WORK, F_MAX_REF } from "../lib/types";
 import { preRingZoneMs } from "../lib/pre-ring";
 import { analyzePreRing, ringZone, exportPhaseLabel } from "../lib/export-metrics";
 import ExportMetricsBar from "./ExportMetricsBar";
 import { FirWindowOptions, openFirSettings } from "./FirSettingsDialog";
-import { openConvolverSummary } from "./ConvolverSummaryDialog";
 import { passbandRange } from "../lib/band-evaluator/extension";
-import { peqStale } from "../stores/peq-optimize";
-import { showStaleConfirmDialog } from "./StalePeqExportDialog";
 import { highQIndices } from "../lib/peq-quality";
 
 import {
@@ -24,7 +23,6 @@ import {
   FREQ_SNAP_COLORS, bandColorFamily, wrapPhase, fmtFreq, computeGroupDelay,
   subsonicMagDb, bandNestedOverlayMagDb, unwrapDegrees,
   PEQ_COLOR, PEQ_HOVER_COLOR, PEQ_DRAG_COLOR, PEQ_BASE_COLOR,
-  STATUS_BAD,
   DEFAULT_GD_COLORS, DEFAULT_EXPORT_COLORS,
   irDataCacheKey,
   keptLogXRange, zoomSpanAllowed, ZOOM_MAX_SPAN_DB, ZOOM_MAX_SPAN_GD_MS,
@@ -35,6 +33,8 @@ import { evaluateBandFull, evaluateSum } from "../lib/band-evaluator";
 import { coherentSum, targetCarriesDelay } from "../lib/band-evaluator/sum";
 import { buildCommonGrid, interpOnGrid, interpPhaseOnGrid, resampleOnLogGrid } from "../lib/band-evaluator/grid";
 import { bandRequestKey } from "../lib/band-evaluator/cache";
+import { edge,setEdge,matrix,setMatrix,axisTools,setAxisTools,selectSection } from "../stores/studio";
+import { junction } from "./Junction";
 import SumStrip from "./SumStrip";
 import { L, lang } from "../lib/i18n";
 import { polarityPhase, polarityAmplitude, phaseEnteringSum, sumGroupDelayMs, sumHfRefDelaySeconds, shiftPhaseByRefDelay, maskStopbandPhase, fitMagRange, fitExportMagRange, peqHandleDb, peqGainAfterDrag, pointInBox, captureFreqSnapshotsFromChart, type FitSeries } from "../lib/plot-display";
@@ -404,6 +404,81 @@ export default function FrequencyPlot() {
     // Trigger re-render to remove snapshot curves from chart (preserve scales)
     redrawSnapshotTab(tab);
   }
+  const snapshotList=()=>plotTab()==="freq"?freqSnapshots(activeBand()?.id??""):plotSnapshots(activeBand()?.id??"",plotTab());
+  bindPlot({
+    get:()=>({band:appState.activeBandId,tab:plotTab(),display:{
+      axis_tools:axisTools(),ir_db:irDbMode(),ir_masking:irShowMasking(),sum_auto:sumPhaseAutoRef(),
+      sum_ref_ms:sumPhaseAutoRef()?sumAutoRefDelayMs():sumPhaseManualRefMs(),
+      sum_subsonic:sumShowSubsonic(),sum_nested:sumShowNested(),
+      export_model:showExpModel(),export_model_phase:showExpModelPh(),export_fir:showExpFir(),export_fir_phase:showExpFirPh(),
+      export_snapshots:expSnapGroups()},sum:isSum(),legend:legendEntries.map(e=>({label:e.label,visible:e.visible})),
+      phase_bounds:["freq","export"].includes(plotTab())?{min:curPhaseMin,max:curPhaseMax}:null,
+      phase_span_deg:[10,720],snapshots:snapshotList().length,snapshot_labels:snapshotList().map(s=>s.label),
+      axes:chart?Object.fromEntries(Object.entries(chart.scales).map(([k,v])=>[k,{min:v.min,max:v.max}])):null}),
+    apply:a=>{
+      if(!chart)throw Error("Chart unavailable");
+      const phase=phaseRequest(a,plotTab());
+      switch(a.action){
+        case "display":{
+          const control=displayRequest(a,plotTab(),isSum()),v=a.visible!;
+          switch(control){
+            case "axis_tools":setAxisTools(v);break;
+            case "ir_db":if(v!==irDbMode()){setIrDbMode(v);zoomStacks.ir=[];irToggleRedrawAutoY()}break;
+            case "ir_masking":setIrShowMasking(v);irToggleRedraw();break;
+            case "sum_auto":if(!v&&sumPhaseAutoRef())setSumPhaseManualRefMs(0);setSumPhaseAutoRef(v);break;
+            case "sum_ref_ms":setSumPhaseManualRefMs(Math.round(a.ref_ms!*1000)/1000);setSumPhaseAutoRef(false);break;
+            case "sum_nested":case "sum_subsonic":{
+              const kind=control==="sum_nested"?"nested":"subsonic";
+              if(v&&!chart.series.some(s=>(s as any)._sumOverlay===kind))throw Error("Overlay unavailable");
+              if(v!==(kind==="nested"?sumShowNested():sumShowSubsonic()))toggleSumOverlay(kind);
+              break;
+            }
+            case "export_snapshot":case "export_snapshot_phase":{
+              const i=a.index??-1,g=expSnapGroups()[i],ph=control==="export_snapshot_phase";
+              const idx=ph?g?.phIdx:g?.magIdx;
+              if(!g||g.num!==a.label||idx==null)throw Error("Refresh plot snapshots");
+              expSnapVis.set("Snap "+g.num+":"+(ph?"ph":"mag"),v);
+              safeToggleSeries(idx,v);
+              setExpSnapGroups(old=>old.map((x,j)=>j===i?{...x,[ph?"phOn":"magOn"]:v}:x));break;
+            }
+            case "export_model":setShowExpModel(v);safeToggleSeries(1,v);break;
+            case "export_fir":setShowExpFir(v);safeToggleSeries(2,v);break;
+            case "export_model_phase":setShowExpModelPh(v);safeToggleSeries(3,v);break;
+            case "export_fir_phase":setShowExpFirPh(v);safeToggleSeries(4,v);break;
+          }
+          break;
+        }
+        case "fit":fitData();break;
+        case "undo_zoom":popZoom();break;
+        case "snapshot":{
+          const before=snapshotList().length;takeSnapshot();
+          if(snapshotList().length===before)throw Error("Snapshot unavailable or limit reached");
+          break;
+        }
+        case "clear":clearSnapshots();break;
+        case "visible":{
+          const e=legendEntries[a.index??-1];
+          if(!e||e.label!==a.label||a.visible===undefined)throw Error("Refresh plot legend");
+          if(a.visible!==e.visible)toggleLegendEntry(a.index!);
+          break;
+        }
+        case "zoom":{
+          const r=a.bounds;
+          if(phase&&!r){pushZoom();setPhaseRange(phase.min,phase.max);break}
+          if(!r||r.xmin>=r.xmax||r.ymin>=r.ymax||plotTab()!=="ir"&&r.xmin<=0)throw Error("Invalid axes");
+          pushZoom();
+          const tab=plotTab();
+          if(tab==="ir"){irCurXMin=r.xmin;irCurXMax=r.xmax;irCurYMin=r.ymin;irCurYMax=r.ymax}
+          else if(tab==="gd"){gdCurYMin=r.ymin;gdCurYMax=r.ymax}
+          else {curMagMin=r.ymin;curMagMax=r.ymax}
+          chart.setScale("x",{min:r.xmin,max:r.xmax});
+          chart.setScale(yScaleKey(tab),{min:r.ymin,max:r.ymax});
+          if(phase)setPhaseRange(phase.min,phase.max);
+          break;
+        }
+      }
+    }
+  });
   const [legendEntries, setLegendEntries] = createStore<LegendEntry[]>([]);
   const [showLegend, setShowLegend] = createSignal(false);
 
@@ -461,29 +536,6 @@ export default function FrequencyPlot() {
    *  nothing. Set from the evaluator result — never re-derived here. */
   const [exportFirRoute, setExportFirRoute] = createSignal<"iir" | "cepstral" | null>(null);
   const windowIsInert = () => exportFirRoute() === "iir";
-  // WAV export state
-  const [exportingWav, setExportingWav] = createSignal(false);
-  const [exportWavError, setExportWavError] = createSignal<string | null>(null);
-  async function handleExportWav() {
-    const b = activeBand();
-    if (!b) return;
-    if (peqStale(b)) {
-      const proceed = await showStaleConfirmDialog([b.name]);
-      if (!proceed) return;
-    }
-    setExportingWav(true);
-    setExportWavError(null);
-    try {
-      // Every route aligns the WAV DELAY (N/2 leading zeros); the peak of a
-      // min-phase band legitimately lands later. See CLAUDE.md.
-      await exportBandWav(b);
-    } catch (e) {
-      console.error("Export WAV failed:", e);
-      setExportWavError(String(e));
-    } finally {
-      setExportingWav(false);
-    }
-  }
   // Export legend visibility
   const [showExpModel, setShowExpModel] = createSignal(true);
   const [showExpFir, setShowExpFir] = createSignal(true);
@@ -710,9 +762,11 @@ export default function FrequencyPlot() {
     const center = (curPhaseMin + curPhaseMax) / 2;
     const half = ((curPhaseMax - curPhaseMin) / 2) * factor;
     if (half * 2 < 10 || half * 2 > 720) { zoomStack().pop(); return; }
-    curPhaseMin = center - half;
-    curPhaseMax = center + half;
-    chart.setScale("phase", { min: curPhaseMin, max: curPhaseMax });
+    setPhaseRange(center-half,center+half);
+  }
+  function setPhaseRange(min:number,max:number){
+    curPhaseMin=min;curPhaseMax=max;
+    chart?.setScale("phase",{min,max});
   }
 
   function scrollPhase(direction: number) {
@@ -880,14 +934,14 @@ export default function FrequencyPlot() {
 
   function isBandColumnActive(colName: string): boolean {
     const pTab = plotTab();
-    if (pTab === "gd") return !irExcludedBands().has(colName);
+    if (pTab === "gd") return false;
     if (pTab === "ir") {
       const hasAny = legendEntries.some((e) =>
         (e.label === colName + " IR" || e.label === colName + " Step"
           || e.label === colName + " tgt IR" || e.label === colName + " tgt Step"
           || (e.label.startsWith(colName + " corr+XO") && (e.label.endsWith(" IR") || e.label.endsWith(" Step"))))
         && e.visible);
-      return hasAny && !irExcludedBands().has(colName);
+      return hasAny;
     }
     return legendEntries.some((e) =>
       (e.label === colName || e.label === colName + " \u00B0"
@@ -951,54 +1005,14 @@ export default function FrequencyPlot() {
       irToggleRedraw();
       return;
     }
-    // On IR/Step and GD: band column toggle updates coherent sum inclusion in sync with newVis
-    if (isSum() && (onIrStep || onGd) && colName !== "\u03A3") {
-      setIrExcludedBands(prev => {
-        const s = new Set(prev);
-        if (newVis) s.delete(colName);
-        else s.add(colName);
-        return s;
-      });
-      setIrRenderTrigger(v => v + 1);
-    }
+    if(onIrStep)irToggleRedraw();
   }
 
   // Toggle all IR or all Step series at once (header click in legend table)
   function toggleAllIrOrStep(suffix: "IR" | "Step") {
-    const matching: number[] = [];
-    for (let i = 0; i < legendEntries.length; i++) {
-      if (legendEntries[i].label.endsWith(" " + suffix)) matching.push(i);
-    }
-    if (matching.length === 0) return;
-
-    // Collect unique categories from matching entries
-    const categories = new Set<string>();
-    for (const i of matching) {
-      categories.add(catKey(legendEntries[i]));
-    }
-
-    // Determine which categories are enabled (at least one entry visible)
-    const enabledCats = new Set<string>();
-    for (const cat of categories) {
-      for (let i = 0; i < legendEntries.length; i++) {
-        if (catKey(legendEntries[i]) === cat && legendEntries[i].visible) {
-          enabledCats.add(cat);
-          break;
-        }
-      }
-    }
-
-    // Build list of entries from enabled categories only
-    const scopedMatching: number[] = [];
-    for (const i of matching) {
-      if (enabledCats.has(catKey(legendEntries[i]))) {
-        scopedMatching.push(i);
-      }
-    }
-    if (scopedMatching.length === 0) return;
-
-    const allOn = scopedMatching.every(i => legendEntries[i].visible);
-    const newVis = !allOn;
+    const {indices:scopedMatching, visible:newVis} = irGroupToggle(legendEntries,suffix);
+    if (!scopedMatching.length) return;
+    const empty = !legendEntries.some(e=>e.visible);
     for (const i of scopedMatching) {
       if (legendEntries[i].visible !== newVis) {
         setLegendEntries(i, "visible", newVis);
@@ -1006,7 +1020,8 @@ export default function FrequencyPlot() {
         else bandVisMap.set(catKey(legendEntries[i]), newVis);
       }
     }
-    irToggleRedraw();
+    if (empty) irToggleRedrawAutoY();
+    else irToggleRedraw();
   }
 
   // Find a legend entry for a specific [bandName, category] cell
@@ -1065,6 +1080,12 @@ export default function FrequencyPlot() {
     return { ir, step };
   }
 
+  const summedOutput=()=>legendEntries.some(e=>e.label==="Σ corr FIR")?"corrfir":"corrected";
+  const sumLayers=[
+    {name:()=>L("Полосы","Bands"),pick:(e:LegendEntry)=>e.category===summedOutput()&&!isPhaseEntry(e)&&!e.label.startsWith("Σ ")},
+    {name:()=>L("Цель","Target"),pick:(e:LegendEntry)=>e.category==="target"&&!isPhaseEntry(e)&&e.label.startsWith("Σ ")},
+    {name:()=>L("Фаза","Phase"),pick:(e:LegendEntry)=>e.category===summedOutput()&&isPhaseEntry(e)}
+  ];
   // Переключение всей категории (targets / measurements / corrected)
   function toggleCategory(cat: "measurement" | "target" | "corrected" | "peq" | "fir" | "corrfir") {
     toggleEntries((e) => e.category === cat);
@@ -1200,7 +1221,7 @@ export default function FrequencyPlot() {
           for (let dec = 0; dec <= 2; dec++) {
             const labels = vals.map(v => v == null ? "" : v.toFixed(dec));
             const nonEmpty = labels.filter(s => s !== "");
-            if (new Set(nonEmpty).size === nonEmpty.length) return labels;
+            if (new Set(nonEmpty).size === nonEmpty.length && vals.every((v,i)=>v==null||Math.abs(v-Number(labels[i]))<1e-7)) return labels;
           }
           // Still duplicates at 2 decimals — hide duplicates, keep first occurrence
           const labels = vals.map(v => v == null ? "" : v.toFixed(2));
@@ -1244,6 +1265,14 @@ export default function FrequencyPlot() {
         // If we have a saved visibility state, always use it (user's explicit choice)
         if (prevVisMap.has(e.label)) {
           return { ...e, visible: prevVisMap.get(e.label)! };
+        }
+        // Start with the design goal, editable EQ and one resulting response.
+        // The measured response remains the fallback on an uncorrected band.
+        if (!inSum && plotTab()==="freq" && e.category!=="snapshot") {
+          const output=input.legend!.some(x=>x.category==="corrfir")?"corrfir":
+            input.legend!.some(x=>x.category==="corrected")?"corrected":"measurement";
+          return {...e,visible:!isPhaseEntry(e) &&
+            (e.category===output || e.category==="target" || e.category==="peq")};
         }
         // Otherwise use the default from renderBandMode/renderSumMode
         return e;
@@ -1801,6 +1830,7 @@ export default function FrequencyPlot() {
     void (band ? freqSnapshots(band.id) : null);
     const dragging = peqDragging();
     const pTab = plotTab();
+    if(!sumMode||pTab!=="freq")setEdge(null);
     void irRenderTrigger(); // track: force IR re-render from legend band toggles
 
     // b141.2: Export-tab preview is computed inside renderExportTab from the
@@ -1814,6 +1844,7 @@ export default function FrequencyPlot() {
       firNarrowbandLimit(); firNbSmoothingOct(); firNbMaxExcess();
     }
     if (sumMode && pTab === "freq") {
+      edge();
       sumPhaseAutoRef();
       sumPhaseManualRefMs();
     }
@@ -1972,7 +2003,7 @@ export default function FrequencyPlot() {
       // Status label reflects the user's linear-phase choice + subsonic state
       // (b141.104, audit 4.23: HP min + LP lin reads «Mixed-Phase»).
       const phaseLabel = exportPhaseLabel(
-        target.high_pass, target.low_pass, hasActiveSubsonicProtect(target.high_pass));
+        target.high_pass, target.low_pass, hasActiveSubsonicProtect(target.high_pass)) + (band.phaseTrims?.length?" + φ FIR":"");
       // Normalize model mag (combined = target+peq, shifted by FIR norm)
       const normModelMag = targetMag.map((v: number, i: number) => (v + (peqMagArr[i] ?? 0)) - firResult.norm_db);
 
@@ -3637,7 +3668,8 @@ export default function FrequencyPlot() {
     // objects on every render, so the identity-keyed eval cache missed on
     // every Σ toggle (full N-band DSP per click). evaluateSum snapshots the
     // scalar fields itself and keys measurements by identity.
-    const bands: BandState[] = appState.bands;
+    const pair=junction();
+    const bands: BandState[] = pair?[pair.a,pair.b]:appState.bands;
     // b141.78: each band's EXPORTED FIR (metadata only, shared cache), started
     // with the export settings read now — for the Σ «FIR» row.
     const firPromises = bands.map((b) => b.targetEnabled && b.measurement
@@ -3850,6 +3882,12 @@ export default function FrequencyPlot() {
         }
       }
 
+      if (legend.some(e=>e.category==="corrfir"&&e.label==="Σ corr FIR")) {
+        for(const e of legend){
+          e.visible=e.category==="corrfir"&&!e.label.endsWith("°");
+          if(e.visible){const sr=uSeries[e.seriesIdx];sr.dash=[];sr.width=e.label.startsWith("Σ")?2.4:1.4;}
+        }
+      }
       // b142: per-band protective (subsonic) and nested crossover overlay curves
       // on Σ SPL, toggled live via checkboxes in .cursor-readout.
       const showSubOverlay = untrack(sumShowSubsonic);
@@ -3891,7 +3929,7 @@ export default function FrequencyPlot() {
 
       // b140.3.1.6: collect crossover points so handles render and mouse
       // handlers (drag / dbl-click) work in New SUM, parity with Legacy.
-      const crossovers = getCrossovers();
+      const crossovers = getCrossovers().filter(x=>!pair||x.bandId===pair.a.id);
       if (result.sumTargetMag) {
         for (const xo of crossovers) {
           let bestIdx = 0;
@@ -3978,14 +4016,16 @@ export default function FrequencyPlot() {
       if (newFreq > F_MAX_WORK) newFreq = F_MAX_WORK;
 
       // Clamp between adjacent crossovers
-      const xi = draggingXo()!;
+      const allEdges=getCrossovers();
+      const xi=allEdges.findIndex(x=>x.bandId===currentCrossovers[draggingXo()!]?.bandId);
+      if(xi<0)return;
       const MIN_GAP = 1.1; // minimum ratio between adjacent crossovers
       if (xi > 0) {
-        const prevFreq = currentCrossovers[xi - 1].freq;
+        const prevFreq = allEdges[xi - 1].freq;
         if (newFreq < prevFreq * MIN_GAP) newFreq = prevFreq * MIN_GAP;
       }
-      if (xi < currentCrossovers.length - 1) {
-        const nextFreq = currentCrossovers[xi + 1].freq;
+      if (xi < allEdges.length - 1) {
+        const nextFreq = allEdges[xi + 1].freq;
         if (newFreq > nextFreq / MIN_GAP) newFreq = nextFreq / MIN_GAP;
       }
 
@@ -4011,7 +4051,8 @@ export default function FrequencyPlot() {
         // Rebuilt from six fields, a dragged «1 − H» low-pass lost its flag
         // and became the plain mirror of its neighbour.
         const lp = xo ? cloneFilterConfig(appState.bands.find((b) => b.id === xo.bandId)?.target.low_pass) : null;
-        if (xo && lp) setBandLowPass(xo.bandId, { ...lp, freq_hz: finalFreq });
+        if(xo&&lp&&finalFreq===lp.freq_hz) { setEdge(xo.bandId); setMatrix(false); }
+        else if (xo && lp) setBandLowPass(xo.bandId, { ...lp, freq_hz: finalFreq });
       }
       if (chart?.over) chart.over.style.cursor = "";
     };
@@ -4032,7 +4073,8 @@ export default function FrequencyPlot() {
     // separate window is gone) — a double-click puts the caret in the card's
     // frequency field.
     const xo = currentCrossovers[hit];
-    const card = document.querySelector<HTMLElement>(`[data-xo-band="${xo.bandId}"]`);
+    setMatrix(false);setEdge(xo.bandId);
+    const card = document.querySelector<HTMLElement>(".studio-xo");
     const field = card?.querySelector<HTMLInputElement>("input.num-field");
     card?.scrollIntoView({ block: "nearest", inline: "nearest" });
     field?.focus();
@@ -4054,7 +4096,7 @@ export default function FrequencyPlot() {
     if (freq > F_MAX_WORK) freq = F_MAX_WORK;
 
     addPeqBand(bd.id, { freq_hz: Math.round(freq), gain_db: 0, q: 4.32, enabled: true, filter_type: "Peaking" });
-    setSelectedPeqIdx(0); // new band is added at index 0
+    selectSection("peq");setSelectedPeqIdx(0); // new band is added at index 0
   }
 
   // ----------------------------------------------------------------
@@ -4130,7 +4172,7 @@ export default function FrequencyPlot() {
         freq: pb.freq_hz, gain: pb.gain_db, type: pb.filter_type,
         curFreq: chart.posToVal(mx, "x"), curDb: chart.posToVal(my, "mag"),
       };
-      setSelectedPeqIdx(bestIdx);
+      selectSection("peq");setSelectedPeqIdx(bestIdx);
       window.addEventListener("mousemove", handlePeqDragMove);
       window.addEventListener("mouseup", handlePeqDragUp);
     }
@@ -4258,18 +4300,35 @@ export default function FrequencyPlot() {
   });
 
   return (
-    <div class="plot-wrapper">
+    <div class="plot-wrapper" classList={{"studio-axis":axisTools()}}>
       <div class="plot-tabs-strip">
         <button class={`plot-tab ${plotTab() === "freq" ? "active" : ""}`} onClick={() => setPlotTab("freq")} title={L("АЧХ + фаза (магнитуда и фаза по частоте)", "Magnitude + phase vs frequency")}>{L("АЧХ", "SPL")}</button>
         <button class={`plot-tab ${plotTab() === "ir" ? "active" : ""}`} onClick={() => setPlotTab("ir")} title={L("Импульсная и переходная характеристика", "Impulse and step response")}>{L("Импульс", "IR/Step")}</button>
         <button class={`plot-tab ${plotTab() === "gd" ? "active" : ""}`} onClick={() => setPlotTab("gd")} title={L("Групповая задержка (мс)", "Group delay (ms)")}>{L("ГВЗ", "GD")}</button>
         {/* b141.11: экспорт по-полосный — в режиме «Сумма» вкладка скрыта */}
         <Show when={!isSum()}>
-          <button class={`plot-tab ${plotTab() === "export" ? "active" : ""}`} onClick={() => setPlotTab("export")} title={L("Предпросмотр модели и FIR + экспорт WAV", "Model and FIR preview + WAV export")}>{L("Экспорт", "Export")}</button>
+          <button class={`plot-tab ${plotTab() === "export" ? "active" : ""}`} onClick={() => setPlotTab("export")} title={L("Предпросмотр модели и FIR", "Model and FIR preview")}>{L("Модель / FIR", "Model / FIR")}</button>
         </Show>
+        <Show when={isSum()&&plotTab()==="freq"}>
+          <span class="studio-desc">{junction()?L("Σ пары","Pair sum"):L("Σ · нормировка полос","Σ · normalized")}</span>
+        </Show>
+        <Show when={isSum()&&!matrix()&&plotTab()==="freq"}>
+          <For each={sumLayers}>{s=>
+            <Show when={legendEntries.some(s.pick)}>
+              <button class="studio-mode" aria-pressed={legendEntries.filter(s.pick).every(e=>e.visible)}
+                onClick={()=>toggleEntries(s.pick)}>{s.name()}</button>
+            </Show>
+          }</For>
+        </Show>
+        <span class="studio-grow"/>
+        <Show when={isSum()}>
+          <button class="studio-mode" aria-pressed={matrix()} onClick={()=>{setMatrix(!matrix());setEdge(null)}}>{matrix()?L("Обзор","Overview"):L("Матрица","Matrix")}</button>
+        </Show>
+        <button class="studio-mode" aria-pressed={axisTools()} onClick={()=>setAxisTools(!axisTools())}>{L("Масштаб","Zoom")}</button>
+        <button class="studio-mode" onClick={fitData} title={L("Вписать данные","Fit data")}>⤢</button>
       </div>
       <div class="cursor-readout">
-        <div class="readout-curves-area">
+        <div class="readout-curves-area" classList={{"studio-empty":cursorValues().length===0}}>
           <span class="readout-item">
             <span class="readout-label">{plotTab() === "ir" ? L("Время:", "Time:") : L("Частота:", "Freq:")}</span>
             <span class="readout-value">{cursorFreq()}</span>
@@ -4335,7 +4394,7 @@ export default function FrequencyPlot() {
                 );
             return (
               <>
-                <div class="sum-overlay-toggles">
+                <div class="sum-overlay-toggles" hidden={!matrix()}>
                   <span class="readout-sep" />
                   <span
                     class="fb-checkbox"
@@ -4368,13 +4427,13 @@ export default function FrequencyPlot() {
                   >
                     <span class={`fb-check-box ${sumShowNested() && nestBands().length > 0 ? "checked" : ""}`} />
                     <span class="fb-check-label">
-                      {L("Вложенные", "Nested")}{nestBands().length > 0 ? ` (${nestBands().length})` : ""}
+                      {L("Показать вложенные", "Show nested")}{nestBands().length > 0 ? ` (${nestBands().length})` : ""}
                     </span>
                   </span>
                 </div>
-                <div class="sum-phase-ref" title={refTip()}>
+                <div class="sum-phase-ref" hidden={!matrix()&&!legendEntries.some(e=>isPhaseEntry(e)&&e.visible)} title={refTip()}>
                   <span class="readout-sep" />
-                  <span class="readout-label">{L("Фаза t₀:", "Phase t₀:")}</span>
+                  <span class="readout-label">{L("Опора графика t₀", "Plot t₀")}</span>
                   <button
                     type="button"
                     class={`tb-btn tb-btn-xs ${sumPhaseAutoRef() ? "active" : ""}`}
@@ -4391,18 +4450,18 @@ export default function FrequencyPlot() {
                   <input
                     type="number"
                     class="delay-input sum-phase-ref-input"
-                    step={0.01}
+                    step={0.001}
                     aria-label={L("Опорное время фазы на графике Σ, мс", "Σ plot phase reference time, ms")}
-                    value={shownMs().toFixed(2)}
+                    value={shownMs().toFixed(3)}
                     onChange={(e) => {
                       const v = parseFloat(e.currentTarget.value);
                       if (Number.isFinite(v)) {
-                        const clamped = Math.max(-100, Math.min(100, Math.round(v * 100) / 100));
+                        const clamped = Math.max(-100, Math.min(100, Math.round(v * 1000) / 1000));
                         setSumPhaseManualRefMs(clamped);
                         setSumPhaseAutoRef(false);
-                        e.currentTarget.value = clamped.toFixed(2);
+                        e.currentTarget.value = clamped.toFixed(3);
                       } else {
-                        e.currentTarget.value = shownMs().toFixed(2);
+                        e.currentTarget.value = shownMs().toFixed(3);
                       }
                     }}
                     ref={(el) => {
@@ -4410,8 +4469,8 @@ export default function FrequencyPlot() {
                       attachFieldWheel(el, {
                         onSteps: (steps, coarse) => {
                           const base = draft ?? shownMs();
-                          draft = Math.max(-100, Math.min(100, Math.round((base + steps * 0.01 * (coarse ? 10 : 1)) * 100) / 100));
-                          el.value = draft.toFixed(2);
+                          draft = Math.max(-100, Math.min(100, Math.round((base + steps * 0.001 * (coarse ? 10 : 1)) * 1000) / 1000));
+                          el.value = draft.toFixed(3);
                           setSumPhaseManualRefMs(draft);
                           setSumPhaseAutoRef(false);
                         },
@@ -4587,25 +4646,6 @@ export default function FrequencyPlot() {
                 title={L("Полоса инвертирована (NOR/INV в блоке «Цель»). WAV будет записан в противофазе с суффиксом _INV.", "Band polarity is inverted (NOR/INV in Target). WAV will be written inverted with _INV suffix.")}
               >INV</span>
             </Show>
-            <Show when={exportWavError()}>
-              <span style={{ color: STATUS_BAD, "font-size": "var(--fs-sm)" }}>{exportWavError()}</span>
-            </Show>
-            <button
-              class="tb-btn primary"
-              disabled={exportingWav() || !activeBand()}
-              onClick={handleExportWav}
-              title={!activeBand() ? L("Выберите полосу для экспорта", "Select a band to export") : L("Экспортировать FIR этой полосы в WAV", "Export this band's FIR to WAV")}
-            >
-              {exportingWav() ? L("Экспорт…", "Exporting…") : L("Экспорт WAV", "Export WAV")}
-            </button>
-            <button
-              type="button"
-              class="tb-btn"
-              onClick={openConvolverSummary}
-              title={L("Сводка для конвольвера и экспорт WAV всех полос", "Convolver summary and batch WAV export")}
-            >
-              {L("Все полосы…", "All bands…")}
-            </button>
           </div>
         </div>
       </Show>
@@ -5128,6 +5168,11 @@ export default function FrequencyPlot() {
           }}
           toggleColumn={toggleColumn}
           toggleCategory={toggleCategory}
+          sumMember={name=>!irExcludedBands().has(name)}
+          toggleMember={name=>{
+            setIrExcludedBands(prev=>{const s=new Set(prev); if(s.has(name))s.delete(name);else s.add(name);return s;});
+            setIrRenderTrigger(v=>v+1);
+          }}
           bandIncluded={isBandColumnActive}
           convDelays={convDelays}
           xoX={xoX}

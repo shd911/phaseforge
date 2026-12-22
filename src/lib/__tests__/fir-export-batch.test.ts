@@ -129,8 +129,8 @@ describe("formatConvolverSummaryMarkdown (a5)", () => {
     };
     const md = formatConvolverSummaryMarkdown(summary, "5 полос");
     expect(md).toContain("# 5 полос — 48 kHz · 65536 taps · Blackman");
-    expect(md).toContain("| Sub | `Sub_48000_65536_IIR.wav` | +2.5 | 13.32 (0.82 + 12.50) | NOR |");
-    expect(md).toContain("| Tweeter | `Tweeter_48000_65536_Blackman_INV.wav` | -3.0 | 1.45 | INV (in WAV) |");
+    expect(md).toContain("| Sub | `Sub_48000_65536_IIR.wav` | +2.5 | 13.320 (0.820 + 12.500) | NOR |");
+    expect(md).toContain("| Tweeter | `Tweeter_48000_65536_Blackman_INV.wav` | -3.0 | 1.450 | INV (in WAV) |");
   });
 });
 
@@ -174,6 +174,17 @@ describe("exportAllBandsWav (a5)", () => {
     expect(res).toBeNull();
     expect(evalFull).not.toHaveBeenCalled();
     expect(tauriInvoke).not.toHaveBeenCalledWith("export_fir_wav", expect.anything());
+  });
+
+  it("takes an independent copy of phase trims before the export dialog opens", async () => {
+    dialogOpen.mockResolvedValueOnce("/tmp/pf-export/");
+    const band = mkBand({ id: "2", name: "Band 2 · Mid",
+      phaseTrims:[{edge:'["1","2"]', hz:1700, offset:13, slope:5}] });
+    const pending = exportAllBandsWav([band]);
+    band.phaseTrims![0].offset=52;
+    const out = await pending;
+    expect(evalFull.mock.calls[0][0].band.phaseTrims[0].offset).toBe(13);
+    expect(out!.summary.rows[0].phaseLabel).toContain("φ FIR");
   });
 
   it("exports all target-enabled bands, skips disabled ones, and bakes INV polarity into WAV samples", async () => {

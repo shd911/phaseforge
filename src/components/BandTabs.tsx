@@ -10,7 +10,7 @@ import {
   renameBand,
   isSum,
 } from "../stores/bands";
-import { peqStale } from "../stores/peq-optimize";
+import { peqChanges, peqStale, peqWarning } from "../stores/peq-optimize";
 import { L } from "../lib/i18n";
 
 export default function BandTabs() {
@@ -161,7 +161,8 @@ export default function BandTabs() {
                   class="band-tab-stale-dot"
                   style={{ visibility: peqStale(band) ? "visible" : "hidden" }}
                   aria-hidden={!peqStale(band)}
-                  title={peqStale(band) ? L("PEQ устарел", "PEQ is stale") : undefined}
+                  data-severity={peqChanges(band)[0]?.level}
+                  title={peqWarning(band) || undefined}
                 >●</span>
               </>
             )}

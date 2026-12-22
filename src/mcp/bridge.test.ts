@@ -1,0 +1,162 @@
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { ask } from "@tauri-apps/plugin-dialog";
+import { execute, checkOutput } from "./checked-execute";
+import { revision, setAccess } from "./model";
+import { setCurrentProjectPath } from "../lib/project-io";
+import * as B from "../stores/bands";
+import * as H from "../stores/history";
+
+vi.mock("@tauri-apps/api/core", () => ({
+  invoke: vi.fn(async (cmd: string) => (cmd === "mcp_pending" ? true : undefined)),
+}));
+vi.mock("@tauri-apps/plugin-dialog", () => ({
+  ask: vi.fn(async () => false),
+  open: vi.fn(),
+  save: vi.fn(),
+}));
+vi.mock("../lib/toast", () => ({ showToast: vi.fn() }));
+
+function call(name: string, args: Record<string, unknown> = {}, deadline = Date.now() + 10000) {
+  return execute({ name, args, ticket: 1, deadline, client: "test" });
+}
+const write = (name: string, args: Record<string, unknown>) =>
+  call(name, { revision: revision(), ...args });
+const editDelay = (band_id: string, delay_ms: number) =>
+  write("bands_edit", { edits: [{ band_id, delay_ms }] });
+let a: string, b: string;
+beforeEach(() => {
+  vi.clearAllMocks();
+  setCurrentProjectPath("/tmp/test.pfproj");
+  B.resetAppState({
+    bands: [B.createBand(1), B.createBand(2)],
+    activeBandId: B.SUM_ID,
+    showPhase: true,
+    showMag: true,
+    showTarget: true,
+    nextBandNum: 3,
+  });
+  [a, b] = B.appState.bands.map((x) => x.id);
+  H.clearHistory();
+  B.setIsDirty(false);
+  setAccess("edit");
+});
+
+describe("Studio MCP", () => {
+  it("requires distinct offline, blocked and live status payloads",()=>{
+    const check=(data:unknown)=>checkOutput("studio_status",data);
+    expect(()=>check({online:true})).toThrow();
+    expect(()=>check({online:false})).toThrow();
+    check({online:false,hint:"Start Studio"});
+    check({online:true,role:"blocked",access:"off"});
+    expect(()=>check({online:true,role:"observer",access:"off"})).toThrow();
+  });
+  it("requires a recovery snapshot, guide actions, and file metadata for a successful receipt row",()=>{
+    expect(()=>checkOutput("hqp_recovery_get",{revision:"r",recovery:{comparison:null,issue:null}})).toThrow();
+    expect(()=>checkOutput("guide_get",{revision:"r",actions:{},guide:{visible:false,step:null,steps:10,progress:null},measurement:{route:"direct",acquiring:false,panel:null,wavTiming:[]}})).toThrow();
+    const row={path:"protection/01.wav",status:"ok",expected:"a".repeat(64),issues:[]};
+    const report={revision:"r",files:[row],id:"a",source:"local project",receipt:null,timing_status:"missing",complete:false,hashes_match:false,verified:false,equal_length:null};
+    expect(()=>checkOutput("hqp_files",report)).toThrow();
+  });
+  it("hides project when disabled and rejects writes in read mode", async () => {
+    setAccess("off");
+    expect((await call("studio_status")).project).toBeUndefined();
+    await expect(call("project_get")).rejects.toThrow(/disabled/);
+    setAccess("read");
+    expect((await call("project_get")).bands).toHaveLength(2);
+    await expect(editDelay(b, 0.4)).rejects.toThrow(/read-only/);
+    expect(B.isDirty()).toBe(false);
+  });
+
+  it("rejects unknown arguments, invalid numbers and partially valid batches before editing", async () => {
+    const key = revision();
+    await expect(call("project_save", { revision: key, path: "/tmp/a" })).rejects.toThrow(/Unexpected/);
+    await expect(write("bands_edit", { edits: [{ band_id: b, extra: true }] })).rejects.toThrow(
+      /Unexpected/,
+    );
+    await expect(editDelay(a, NaN)).rejects.toThrow(/Invalid/);
+    await expect(
+      write("bands_edit", {
+        edits: [
+          { band_id: a, delay_ms: 1 },
+          { band_id: "absent", name: "bad" },
+        ],
+      }),
+    ).rejects.toThrow(/not found/);
+    await expect(
+      write("bands_edit", {
+        edits: [
+          { band_id: a, name: "test" },
+          { band_id: a, name: "test2" },
+        ],
+      }),
+    ).rejects.toThrow(/Duplicate/);
+    expect(revision()).toBe(key);
+    expect(H.canUndo()).toBe(false);
+    expect(ask).not.toHaveBeenCalled();
+  });
+
+  it("uses milliseconds, blocks stale replay, separates rapid edits, supports undo and redo", async () => {
+    const prev = revision();
+    const first = await editDelay(b, 1.096);
+    expect(B.appState.bands[1].alignmentDelay).toBeCloseTo(0.001096, 9);
+    await expect(call("band_add", { revision: prev })).rejects.toThrow(/Stale/);
+    await editDelay(b, 1.068);
+    expect(first.bands[1].delay_ms).toBeCloseTo(1.096);
+    const restored = await write("history_step", { direction: "undo" });
+    expect(restored.bands[1].delay_ms).toBeCloseTo(1.096);
+    expect((await write("history_step", { direction: "redo" })).bands[1].delay_ms).toBeCloseTo(1.068);
+  });
+
+  it("invalidates pending writes on Save As even with identical band data", async () => {
+    const key = revision();
+    setCurrentProjectPath("/tmp/duplicate.pfproj");
+    await expect(call("project_save", { revision: key })).rejects.toThrow(/Stale/);
+    expect(ask).not.toHaveBeenCalled();
+  });
+
+  it("does not disturb an active gesture or commit expired requests", async () => {
+    await expect(call("band_add", { revision: revision() }, Date.now() - 1)).rejects.toThrow(/expired/);
+    H.beginInteraction("drag");
+    try {
+      await expect(editDelay(a, 0.7)).rejects.toThrow(/finish/i);
+    } finally {
+      H.commitInteraction();
+    }
+    expect(B.isDirty()).toBe(false);
+  });
+
+  it("respects local confirmation and rechecks revision on returning from a dialog", async () => {
+    await expect(write("project_save", {})).rejects.toThrow(/declined/);
+    vi.mocked(ask).mockImplementationOnce(async () => {
+      B.setAlignmentDelay(a, 0.001);
+      return true;
+    });
+    await expect(write("band_remove", { band_id: b })).rejects.toThrow(/stale/);
+    expect(B.appState.bands).toHaveLength(2);
+    await expect(write("preview_apply", { preview_id: "lost" })).rejects.toThrow(/expired/);
+  });
+
+  it("propagates linked crossovers while rejecting an inverted passband", async () => {
+    await write("crossover_edit", { band_id: a, side: "lp", freq_hz: 1650, linked: false });
+    await write("crossover_edit", { band_id: b, side: "hp", freq_hz: 1700, linked: true });
+    const p = await call("project_get");
+    expect(p.bands[0].target.low_pass.freq_hz).toBe(1700);
+    expect(p.bands[1].target.high_pass.freq_hz).toBe(1700);
+    await expect(write("crossover_edit", { band_id: b, side: "lp", freq_hz: 1500 })).rejects.toThrow(
+      /exceed/,
+    );
+    expect(revision()).toBe(p.revision);
+  });
+
+  it("round-trips PEQ and validates exclusion bounds", async () => {
+    const filters = [{ filter_type: "Peaking", freq_hz: 2350, gain_db: -3, q: 1.25, enabled: true }];
+    const zones = [{ startHz: 80, endHz: 110 }];
+    expect((await write("peq_set", { band_id: b, filters })).bands[1].peq).toEqual(filters);
+    const after = await write("peq_exclusions", { band_id: b, zones });
+    expect(after.bands[1].exclusions).toEqual(zones);
+    await expect(
+      write("peq_exclusions", { band_id: b, zones: [{ startHz: 200, endHz: 10 }] }),
+    ).rejects.toThrow(/interval/);
+    expect(revision()).toBe(after.revision);
+  });
+});

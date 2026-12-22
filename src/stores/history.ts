@@ -15,6 +15,8 @@ import type { PeqBand, TargetCurve, ExclusionZone, PeqOptimizedTarget } from "..
 import { L } from "../lib/i18n";
 
 export interface LightBand {
+  bem?: import("../lib/bem").Bem;
+  source?: Pick<import("./bands").BandState,"measurement"|"measurementFile"|"settings"|"rew">;
   id: string;
   name: string;
   peqBands: PeqBand[];
@@ -23,6 +25,7 @@ export interface LightBand {
   inverted: boolean;
   linkedToNext: boolean;
   alignmentDelay: number;
+  phaseTrims?: import("../lib/phase-fit").PhaseTrim[];
   color: string;
   exclusionZones: ExclusionZone[];
   peqOptimizedTarget: PeqOptimizedTarget | null;
@@ -33,6 +36,9 @@ export interface LightBand {
 }
 
 export interface HistoryEntry {
+  room?: import("../lib/fdtd").Room;
+  hqp?: import("../lib/hqp").Routing;
+  geometry?: import("../lib/geometry").Geometry;
   bands: LightBand[];
   activeBandId: string;
   nextBandNum: number;
@@ -62,6 +68,14 @@ const [version, setVersion] = createSignal(0);
  *  its own, and the next undo rolled back two steps. */
 let _epoch = 0;
 export function historyEpoch(): number { return _epoch; }
+
+// Separate explicit external commands from wheel/key repeats in the UI.
+export function separateHistoryEdits(): boolean {
+  if (_activeBuffer || _suppressed) return false;
+  _coalesceLabel = "";
+  _coalesceTs = 0;
+  return true;
+}
 
 export function registerHistoryHooks(
   capture: (label: string) => HistoryEntry,
@@ -185,6 +199,7 @@ const HISTORY_RU: Record<string, string> = {
   "Remove band": "удаление полосы",
   "Rename band": "переименование полосы",
   "Reorder bands": "порядок полос",
+  "REW measurements": "замеры REW",
   "Import measurement": "импорт замера",
   "Clear measurement": "удаление замера",
   "Remove delay": "компенсация задержки",
@@ -201,6 +216,7 @@ const HISTORY_RU: Record<string, string> = {
   "Target high shelf": "ВЧ-полка цели",
   "Edit crossover": "правка раздела",
   "Crossover drag": "перетаскивание раздела",
+  "Fit PEQ and phase": "подбор PEQ, фазы и задержек",
   "Optimize PEQ": "оптимизация PEQ",
   "Optimize all PEQ": "оптимизация всех PEQ",
   "Clear PEQ": "очистка PEQ",

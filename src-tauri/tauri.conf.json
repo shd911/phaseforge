@@ -1,8 +1,8 @@
 {
   "$schema": "../node_modules/@tauri-apps/cli/config.schema.json",
-  "productName": "PhaseForge",
-  "version": "0.1.321",
-  "identifier": "com.phaseforge.desktop",
+  "productName": "PhaseForge Studio",
+  "version": "0.1.354",
+  "identifier": "com.phaseforge.studio.preview",
   "build": {
     "frontendDist": "../dist",
     "devUrl": "http://localhost:1420",
@@ -12,7 +12,7 @@
   "app": {
     "windows": [
       {
-        "title": "PhaseForge — b142.1",
+        "title": "PhaseForge Studio — b173 MCP",
         "width": 1280,
         "height": 800,
         "minWidth": 900,

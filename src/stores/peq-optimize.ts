@@ -4,10 +4,10 @@
 import { createSignal, batch } from "solid-js";
 import { unwrap } from "solid-js/store";
 import { invoke } from "@tauri-apps/api/core";
-import type { PeqBand, PeqConfig, PeqResult, FilterConfig, ExclusionZone, PeqOptimizedTarget, Measurement } from "../lib/types";
+import type { PeqBand, PeqConfig, PeqResult, ExclusionZone, PeqOptimizedTarget, Measurement } from "../lib/types";
 import { cloneFilterConfig, measurementKey, F_MAX_WORK, F_MAX_REF, fMaxForRate } from "../lib/types";
 import {
-  activeBand,
+  activeBand, dirtyGeneration, setPhaseTrims, setAlignmentDelay,
   appState,
   exportHybridPhase,
   exportSampleRate,
@@ -19,10 +19,12 @@ import {
   settingSignal,
 } from "./bands";
 import type { BandState } from "./bands";
-import { pushHistory, historyEpoch } from "./history";
+import { pushHistory, historyEpoch, historyGroup, separateHistoryEdits } from "./history";
 import { passbandRange } from "../lib/band-evaluator/extension";
 import { showToast } from "../lib/toast";
 import { L } from "../lib/i18n";
+import { comparePeqFit, describeChanges } from "../lib/peq-changes";
+import {protectionFloor,rewReferences} from "../lib/rew";
 import { isLinkwitz, measurementWithTransforms } from "../lib/linkwitz";
 
 // --- Signals ---
@@ -86,6 +88,7 @@ export function trimRangeByFloor(
 export class PeqRangeError extends Error {}
 
 interface RangeInputs {
+  protectedLow:number;
   meas: Measurement;
   target: BandState["target"];
   mode: PeqRangeMode;
@@ -99,6 +102,7 @@ interface RangeInputs {
 /** Plain copies of everything the PEQ range depends on — read before any await. */
 function snapshotRangeInputs(b: BandState): RangeInputs {
   return {
+    protectedLow:protectionFloor(b),
     meas: JSON.parse(JSON.stringify(b.measurement!)),
     target: JSON.parse(JSON.stringify(b.target)),
     mode: peqRangeMode(), directLow: peqDirectLow(), directHigh: peqDirectHigh(),
@@ -116,7 +120,7 @@ async function resolveRange(inp: RangeInputs) {
   const [refLow, refHigh] = passbandRange(inp.target?.high_pass?.freq_hz, inp.target?.low_pass?.freq_hz);
   let refOffset = 0, count = 0;
   for (let i = 0; i < meas.freq.length; i++) {
-    if (meas.freq[i] >= refLow && meas.freq[i] <= refHigh) {
+    if (meas.freq[i] >= Math.max(inp.protectedLow,refLow) && meas.freq[i] <= refHigh) {
       refOffset += meas.magnitude[i]; count++;
     }
   }
@@ -132,6 +136,11 @@ async function resolveRange(inp: RangeInputs) {
   let range: [number, number] = inp.mode === "direct"
     ? [Math.min(inp.directLow, inp.directHigh), Math.min(Math.max(inp.directLow, inp.directHigh), fMax)]
     : [20, fMax];
+  if(inp.protectedLow>0){
+    range[0]=Math.max(range[0],inp.protectedLow);
+    if(range[0]>=Math.min(range[1],meas.freq.at(-1)!))
+      throw new PeqRangeError(L("Нет диапазона PEQ выше зоны действия защитного ФВЧ.","No PEQ range above the protective high-pass region."));
+  }
   // b141.129 (external audit 2026-10-29): 21–25 kHz at 44.1 kHz lies wholly above
   // the cap and came back from Rust as «invalid freq_range».
   if (!(range[0] < range[1])) {
@@ -176,7 +185,9 @@ export async function peqRangeFor(b: BandState): Promise<[number, number]> {
 // Disabled PEQ bands are kept in the table as they are; the optimizer re-fits
 // only the enabled slots. Disabled filters and enabled Linkwitz transforms
 // still take up «Макс. полос» (`activeBandBudget`).
-async function optimizeBand(b: BandState): Promise<{ result: PeqResult; frozenBands: PeqBand[] }> {
+import type { PeqReference, PeqAssessment, PeqField, JointPool } from "../lib/peq-assessment";
+
+async function optimizeBand(b: BandState, references?: PeqReference[], joint=false): Promise<{ result: PeqResult; frozenBands: PeqBand[]; assessment?: PeqAssessment; pool?:JointPool }> {
   // b141.5 (audit): pre-read EVERY store-proxy field into plain objects
   // BEFORE the first await. Proxy reads after an await observe concurrent
   // user edits mid-run (mixed pre/post state, lost updates) — project rule
@@ -244,6 +255,16 @@ async function optimizeBand(b: BandState): Promise<{ result: PeqResult; frozenBa
     exclusionZones: exclusionZonesSnap.length > 0 ? exclusionZonesSnap : null,
     smoothFit,
   });
+  if (references !== undefined) {
+    const args = { request: {
+      freq: meas.freq, magnitude: meas.magnitude, phase: meas.phase?.length ? meas.phase : null,
+      fit: measMag, target: targetResp.magnitude, config, hp: fLow, lp: fHigh,
+      zones: exclusionZonesSnap, smooth: smoothFit, current: peqBandsSnap, classic: result.bands, references,
+    } };
+    const pool = joint ? await invoke<JointPool>("joint_peq_pool",args) : undefined;
+    const assessment = pool?.assessment ?? await invoke<PeqAssessment>("assess_peq",args);
+    return { result: assessment.result, frozenBands, assessment, pool };
+  }
   return { result, frozenBands };
 }
 
@@ -266,6 +287,13 @@ export function captureOptimizedTarget(b: BandState): PeqOptimizedTarget {
     // b141.22 (audit): the rate the biquads were fitted at — see PeqOptimizedTarget.
     sample_rate: exportSampleRate(),
     shaping: currentShaping(b),
+    fit: {
+      measurement_name: b.measurement?.name?.split(/[\\/]/).pop() || null,
+      hybrid: exportHybridPhase(), smooth: peqSmoothFit(),
+      range: peqRangeMode() === "direct" ? [peqDirectLow(), peqDirectHigh()] : null,
+      floor: peqFloor(), boost_floor: peqBoostFloor(), max_filters: maxBands(),
+      tolerance: tolerance(), regularization: gainRegularization(), taps: exportTaps(),
+    },
     ...(exportHybridPhase() ? {} : { reference_level_db: b.target.reference_level_db }),
     ...(b.measurement ? { measurement_key: measKeyOf(b)! } : {}),
   };
@@ -279,7 +307,9 @@ function measKeyOf(b: BandState): string | null {
   const m = b.measurement;
   if (!m) return null;
   void m.magnitude; void m.freq;
-  return measurementKey(unwrap(m));
+  const key=measurementKey(unwrap(m));
+  const inputs=rewReferences(b);
+  return inputs.length?key+"|"+inputs.map(r=>[measurementKey(r),r.low.toPrecision(12),r.high.toPrecision(12),r.distance_cm?.toPrecision(12)??""].join(":")).sort().join("|"):key;
 }
 
 function currentShaping(b: BandState): NonNullable<PeqOptimizedTarget["shaping"]> {
@@ -291,60 +321,19 @@ function currentShaping(b: BandState): NonNullable<PeqOptimizedTarget["shaping"]
   };
 }
 
-/** Why the PEQ is stale (for the banner), or null when it is not. */
+/** All differences in descending priority. This is shared by UI, export and MCP. */
+export function peqChanges(b: BandState) {
+  if (!b.peqBands?.length || !b.peqOptimizedTarget) return [];
+  const current = captureOptimizedTarget(b);
+  return comparePeqFit(b.peqOptimizedTarget, current, b.target.reference_level_db);
+}
+
 export function peqStaleReason(b: BandState): string | null {
-  if (!b.peqBands || b.peqBands.length === 0 || !b.peqOptimizedTarget) return null;
-  const snap = b.peqOptimizedTarget;
-  if (!filterEquals(b.target.high_pass, snap.high_pass) || !filterEquals(b.target.low_pass, snap.low_pass)) {
-    return L("кроссовер изменён", "crossover changed");
-  }
-  if (snap.shaping && JSON.stringify(snap.shaping) !== JSON.stringify(currentShaping(b))) {
-    return L("наклон или полки цели изменены", "target tilt or shelves changed");
-  }
-  if (snap.reference_level_db !== undefined && snap.reference_level_db !== b.target.reference_level_db) {
-    return L("уровень цели изменён", "target level changed");
-  }
-  if (!exclusionZonesEquals(b.exclusionZones, snap.exclusion_zones)) return L("зоны исключения изменены", "exclusion zones changed");
-  // b141.103 (audit 3.18): fitted to another measurement.
-  if (snap.measurement_key !== undefined && measKeyOf(b) !== snap.measurement_key) {
-    return L("замер заменён", "measurement replaced");
-  }
-  // b141.22: a fit made at another export rate no longer describes the biquads
-  // that will ship. Snapshots from before b141.22 carry no rate — "unknown".
-  if (snap.sample_rate !== undefined && snap.sample_rate !== exportSampleRate()) {
-    return L("частота дискретизации экспорта изменена", "export sample rate changed");
-  }
-  return null;
+  return peqChanges(b)[0]?.reason ?? null;
 }
 
-const nestedKey = (f: FilterConfig) => (f.nested ?? []).map((n) => `${n.filter_type}/${n.order}/${n.shape}/${n.freq_hz}`).join();
-
-function filterEquals(a: FilterConfig | null, b: FilterConfig | null): boolean {
-  if (a === null && b === null) return true;
-  if (a === null || b === null) return false;
-  return a.filter_type === b.filter_type
-    && a.order === b.order
-    && a.freq_hz === b.freq_hz
-    && a.shape === b.shape
-    && a.q === b.q
-    // b141.22 (audit): both change the target the PEQ was fitted against —
-    // linear_phase flips the route and the phase the correction sees,
-    // subsonic_protect adds an LF roll-off. Omitting them let the fit go
-    // stale in silence.
-    && a.linear_phase === b.linear_phase
-    && (a.subsonic_protect ?? null) === (b.subsonic_protect ?? null)
-    && !!a.complementary === !!b.complementary
-    // b141.134: a nested section changes the target just as its own does.
-    && nestedKey(a) === nestedKey(b);
-}
-
-function exclusionZonesEquals(a: ExclusionZone[], b: ExclusionZone[]): boolean {
-  if (a.length !== b.length) return false;
-  for (let i = 0; i < a.length; i++) {
-    if (a[i].startHz !== b[i].startHz) return false;
-    if (a[i].endHz !== b[i].endHz) return false;
-  }
-  return true;
+export function peqWarning(b: BandState): string {
+  return describeChanges(peqChanges(b));
 }
 
 /** True iff peqBands exist, an optimization snapshot exists, and target or
@@ -463,4 +452,96 @@ export function handleClearPeq() {
   const b = activeBand();
   if (b) { clearBandPeqBands(b.id); setBandStats(b.id, null); }
   setSelectedPeqIdx(null);
+}
+
+// Studio preview is transactional. Resolving or closing a preview never
+// replaces user filters. Exclude failed bands and check revision on apply.
+export interface FitCandidate {
+  id:string;name:string;key:string;old:PeqBand[];bands:PeqBand[];
+  target:PeqOptimizedTarget;result:PeqResult;assessment?:PeqAssessment;pool?:JointPool;temporary?:boolean;
+  a:number[];b:number[];left:number;right:number;
+}
+const revision=()=>historyEpoch()+":"+dirtyGeneration();
+export async function previewPeq(bands:BandState[],field?:PeqField,joint=false){
+  if(joint&&!field) throw Error("Missing joint fit options");
+  if(computing())throw Error(L("Идёт подбор","Fit in progress"));
+  const key=revision();
+  setComputing(true);
+  try{
+    const rows:FitCandidate[]=[],errors:string[]=[];
+    // Limit simultaneous FFT buffers while capturing the same input revision.
+    let queue=Promise.resolve();
+    const settled=await Promise.allSettled(bands.map(async b=>{
+      const old:PeqBand[]=JSON.parse(JSON.stringify(b.peqBands)),target=captureOptimizedTarget(b);
+      const id=b.id,name=b.name,sampleRate=exportSampleRate(),left=20,right=Math.min(30000,sampleRate*.49);
+      const freq=Array.from({length:300},(_,i)=>left*(right/left)**(i/299));
+      const curve=async (all:PeqBand[])=>{
+        const enabled=all.filter(f=>f.enabled);
+        if(!enabled.length)return freq.map(()=>0);
+        const [a]=await invoke<[number[],number[]]>("compute_peq_complex",{freq,bands:enabled,sampleRate});
+        return a;
+      };
+      const extra=field?.get(id)??[];
+      const refs=field?[...rewReferences(b),...structuredClone(extra)]:undefined;
+      if(refs&&refs.length>8)throw Error(L("До 8 дополнительных АЧХ, включая REW.","Up to 8 additional traces including REW."));
+      const run=()=>{
+        if(key!==revision())throw Error(L("Проект изменён","Project changed"));
+        return optimizeBand(b,refs,joint);
+      };
+      const pending=field ? queue.then(run) : run();
+      if(field)queue=pending.then(()=>{},()=>{});
+      const {result,frozenBands,assessment,pool}=await pending;
+      const next=mergeBands(frozenBands,result.bands);
+      const [a,c]=await Promise.all([curve(old),curve(next)]);
+      return {id,name,key,old,bands:next,target,result,assessment,pool,temporary:!!extra.length,a,b:c,left,right};
+    }));
+    if(key!==revision())throw Error(L("Проект изменён. Повторите расчёт.","Project changed. Recalculate."));
+    settled.forEach((r,i)=>{if(r.status==="fulfilled")rows.push(r.value);else errors.push(bands[i].name+" · "+r.reason)});
+    return {rows,errors};
+  }finally{setComputing(false)}
+}
+export function applyPeqPreview(rows:FitCandidate[]){
+  if(!rows.length||rows.some(r=>r.pool||r.temporary||r.key!==revision()||!appState.bands.some(b=>b.id===r.id)))return false;
+  pushHistory(rows.length===1?"Optimize PEQ":"Optimize all");
+  batch(()=>{
+    for(const r of rows){
+      setBandPeqBands(r.id,r.bands);setBandPeqOptimizedTarget(r.id,r.target);
+      setBandStats(r.id,{maxErr:r.result.max_error_db,iters:r.result.iterations});
+    }
+    setSelectedPeqIdx(null);setPeqError(null);
+  });
+  return true;
+}
+
+// Only the local review dialog can commit this proposal. Use the inspected
+// option on each band, not the initial PEQ-only fit from the candidate pool.
+type JointChoice=Pick<import("../lib/joint-fit").JointReport["bands"][number],"id"|"delay"|"trims"|"audit">;
+export function applyJointPreview(key:string,choices:JointChoice[],references:readonly unknown[][]){
+  if(key!==revision()||computing()||choices.length<2||choices.length!==appState.bands.length||
+    references.length!==choices.length||references.some(xs=>xs.length))return false;
+  const transactions:(Omit<JointChoice,"audit">&{bands:PeqBand[];target:PeqOptimizedTarget})[]=[];
+  for(const [i,v] of choices.entries()){
+    const b=appState.bands[i];
+    if(b.id!==v.id||!b.measurement||!b.targetEnabled||!Number.isFinite(v.delay)||Math.abs(v.delay)>10)return false;
+    // The FIR has already been validated by Rust, including any Linkwitz
+    // transforms. Restore muted rows only, without duplicating transforms.
+    const enabled=v.audit.points.map(p=>({...p.band}));
+    const bands=mergeBands(b.peqBands.filter(p=>!p.enabled).map(p=>({...p})),enabled);
+    if(bands.length>maxBands()||enabled.some(p=>!p.enabled||!(p.freq_hz>0)||!(p.q>0)||
+      ![p.q,p.gain_db,p.freq_hz].every(Number.isFinite)))return false;
+    if(v.trims.some(t=>![t.hz,t.offset,t.slope].every(Number.isFinite)))return false;
+    transactions.push({id:v.id,delay:v.delay,trims:v.trims,bands,target:captureOptimizedTarget(b)});
+  }
+  if(!separateHistoryEdits())return false;
+  historyGroup("Fit PEQ and phase",()=>batch(()=>{
+    for(const r of transactions){
+      setBandPeqBands(r.id,r.bands);
+      setBandPeqOptimizedTarget(r.id,r.target);
+      setBandStats(r.id,null);
+      setAlignmentDelay(r.id,r.delay);
+      setPhaseTrims(r.id,r.trims);
+    }
+    setSelectedPeqIdx(null);setPeqError(null);
+  }));
+  return true;
 }

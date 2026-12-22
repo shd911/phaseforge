@@ -6,6 +6,7 @@ let onLma: (() => void) | null = null;
 
 vi.mock("@tauri-apps/api/core", () => ({
   invoke: vi.fn(async (cmd: string, args: any) => {
+    if (cmd === "compute_peq_complex") return [args.freq.map(() => -2),args.freq.map(() => 0)];
     if (cmd === "evaluate_target") {
       // A band with a low-pass has its target 100 dB down above 690 Hz.
       const ref = args.target.reference_level_db as number;
@@ -14,6 +15,10 @@ vi.mock("@tauri-apps/api/core", () => ({
         magnitude: (args.freq as number[]).map((f) => (lp && f > 690 ? ref - 100 : ref)),
         phase: (args.freq as number[]).map(() => 0),
       };
+    }
+    if (cmd === "assess_peq") {
+      const r=args.request;
+      return { references:r.references, result:{bands:r.classic,max_error_db:0.37,iterations:3} };
     }
     if (cmd === "auto_peq_lma") {
       lmaCalls.push(args);
@@ -28,7 +33,7 @@ import {
   appState, addBand, setBandMeasurement, setBandPeqBands, setBandLowPass, resetAppState, createBand,
 } from "../bands";
 import {
-  handleOptimizeAll, handleOptimizePeq, setPeqRangeMode, setPeqDirectLow, setPeqDirectHigh, setPeqFloor,
+  previewPeq, applyPeqPreview, handleOptimizeAll, handleOptimizePeq, setPeqRangeMode, setPeqDirectLow, setPeqDirectHigh, setPeqFloor,
   setMaxBands, captureOptimizedTarget, peqStaleReason, peqRangeFor,
 } from "../peq-optimize";
 import { setBandPeqOptimizedTarget, exportSampleRate, setExportSampleRate } from "../bands";
@@ -135,3 +140,36 @@ describe("new measurement (3.18)", () => {
 
 import { setActiveBand } from "../bands";
 function resetActive(id: string) { setActiveBand(id); }
+
+it("Studio PEQ previews only write on explicit apply and expire on edits",async()=>{
+  const b=appState.bands[0];
+  setBandMeasurement(b.id,meas());
+  setBandPeqBands(b.id,[]);
+  clearHistory();
+  const {rows,errors}=await previewPeq([b]);
+  expect(errors).toEqual([]);
+  expect(b.peqBands).toHaveLength(0);
+  expect(applyPeqPreview(rows)).toBe(true);
+  expect(b.peqBands[0].gain_db).toBe(-2);
+  undo();
+  expect(appState.bands[0].peqBands).toHaveLength(0);
+  expect(applyPeqPreview(rows)).toBe(false);
+});
+
+it("single-trace assessment stays pending and a field preview cannot be committed",async()=>{
+  const b=appState.bands[0];
+  setBandMeasurement(b.id,meas());
+  setBandPeqBands(b.id,[]);
+  clearHistory();
+  const {rows,errors}=await previewPeq([b],new Map());
+  expect(errors).toEqual([]);
+  expect(rows[0].assessment?.result.max_error_db).toBe(0.37);
+  expect(b.peqBands).toHaveLength(0);
+  const field=await previewPeq([b],new Map([[b.id,[{
+    name:"axis",kind:"axis",distance_cm:30,low:100,high:3000,freq:meas().freq,magnitude:meas(90).magnitude
+  }]]]));
+  expect(field.errors).toEqual([]);
+  expect(field.rows[0].assessment?.references).toHaveLength(1);
+  expect(applyPeqPreview(field.rows)).toBe(false);
+  expect(b.peqBands).toHaveLength(0);
+});

@@ -1,4 +1,4 @@
-mod parser;
+pub(crate) mod parser;
 
 pub use parser::{import_measurement, parse_frd, parse_rew_txt};
 
@@ -22,6 +22,11 @@ pub struct Measurement {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct MeasurementMetadata {
+    /// Information in the REW header, never a phase adjustment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timing_reference: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rew_delay_ms: Option<f64>,
     pub date: Option<String>,
     pub mic: Option<String>,
     pub notes: Option<String>,

@@ -15,7 +15,7 @@ const fs: { readFileSync(u: URL, enc: string): string; writeFileSync(u: URL, d: 
   await import(/* @vite-ignore */ FS_MODULE);
 const HERE = import.meta.url;
 import {
-  appState, addBand, setBandMeasurement, setBandPeqBands, setBandPeqOptimizedTarget,
+  appState, setPhaseTrims, addBand, setBandMeasurement, setBandPeqBands, setBandPeqOptimizedTarget,
   setBandTilt, setBandLowShelf, setBandHighShelf, setAlignmentDelay, addExclusionZone,
   setBandHighPass, setBandLowPass, setNestedCrossovers, setNestedCrossoversMode, toggleBandLinked,
 } from "../../stores/bands";
@@ -62,7 +62,13 @@ describe("project schema contract (TS → Rust)", () => {
     setBandHighPass(tree[2], lr(2000));
     expect(appState.bands.find((x) => x.id === tree[0])!.target.low_pass!.nested?.length).toBe(1);
 
+    setPhaseTrims(tree[1], [{ edge: JSON.stringify(tree.slice(0,2)), hz: 200, offset: -4.1, slope: 2.1 }]);
     const project = buildProjectData();
+    expect(project.version).toBe(3);
+    const stableId = (id: string) => "band"+project.bands.findIndex(b=>b.id===id);
+    for (const b of project.bands) for (const t of b.phase_trims??[]) {
+      t.edge = JSON.stringify(JSON.parse(t.edge).map(stableId));
+    }
     setNestedCrossoversMode("center");
     // Band ids are random per run — normalise so the fixture only changes
     // when the schema does.

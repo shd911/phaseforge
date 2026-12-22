@@ -17,12 +17,14 @@ pub mod dispatch;
 pub mod pipeline;
 pub mod ultrasonic;
 pub mod band;
+pub mod studio;
 pub mod section_ring;
 pub mod prering_audibility;
 
 pub use types::*;
 pub use dispatch::{Route, route_for, route_for_target};
 pub use wav::export_wav_f64;
+pub(crate) use wav::export_checked;
 #[cfg(test)]
 pub use legacy::generate_fir;
 pub use cepstral::{generate_model_fir, generate_model_fir_with_sections};

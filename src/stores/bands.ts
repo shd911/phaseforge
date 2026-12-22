@@ -1,4 +1,6 @@
-import { createStore, reconcile } from "solid-js/store";
+import { withoutBand, validateGeometry, type Geometry } from "../lib/geometry";
+import { separateHistoryEdits, historyEpoch } from "./history";
+import { createStore, reconcile, unwrap } from "solid-js/store";
 import { createSignal, batch, untrack, createRoot, createEffect, createComputed, on, type Accessor } from "solid-js";
 import type { Measurement, TargetCurve, ShelfConfig, MergeConfig, PeqBand, FirResult, WindowType, ExclusionZone, AnalysisResult, PeqOptimizedTarget, FilterConfig } from "../lib/types";
 import { MEASUREMENT_COLORS, cloneFilterConfig, withCrossoverOf, F_MIN_WORK, F_MAX_WORK } from "../lib/types";
@@ -49,6 +51,8 @@ export interface PerMeasurementSettings {
 }
 
 export interface BandState {
+  bem?: import("../lib/bem").Bem;
+  rew?: import("../lib/rew").RewTrace[];
   id: string;
   name: string;
   measurement: Measurement | null;
@@ -67,10 +71,14 @@ export interface BandState {
   firResult: FirResult | null; // результат генерации FIR
   crossNormDb: number; // normalization estimate from cross-section peak (dB)
   color: string; // user-assigned curve color
-  alignmentDelay: number; // seconds, visual-only SUM phase alignment delay
+  phaseTrims?: import("../lib/phase-fit").PhaseTrim[];
+  alignmentDelay: number; // seconds, applied by the host
 }
 
 export interface AppState {
+  room?: import("../lib/fdtd").Room;
+  hqp?: import("../lib/hqp").Routing;
+  geometry?: Geometry;
   bands: BandState[];
   activeBandId: string; // band id or "__sum__"
   showPhase: boolean;
@@ -347,6 +355,53 @@ export function isSum(): boolean {
 // Band management
 // ---------------------------------------------------------------------------
 
+export const geometryStamp = () => historyEpoch()+":"+dirtyGeneration();
+export function applyRoom(room:import("../lib/fdtd").Room|undefined,stamp:string) {
+  if(stamp!==geometryStamp()||!separateHistoryEdits())return false;
+  pushHistory("FDTD");
+  batch(()=>{
+    setState("room",undefined);
+    if(room)setState("room",structuredClone(unwrap(room)));
+    markSettingsDirty();
+  });
+  return true;
+}
+export function applyRouting(plan:import("../lib/hqp").Routing|undefined,stamp:string){
+  if(stamp!==geometryStamp()||!separateHistoryEdits())return false;
+  pushHistory("HQPlayer");
+  batch(()=>{
+    setState("hqp",undefined);
+    if(plan)setState("hqp",structuredClone(unwrap(plan)));
+    markSettingsDirty();
+  });
+  return true;
+}
+export function applyGeometry(geometry:Geometry|null, stamp:string) {
+  if (stamp!==geometryStamp() || !separateHistoryEdits()) return false;
+  if (geometry) validateGeometry(geometry, state.bands.map(b=>b.id));
+  pushHistory("Geometry");
+  batch(()=>{
+    setState("geometry",undefined);
+    if (geometry) setState("geometry",structuredClone(unwrap(geometry)));
+    markSettingsDirty();
+  });
+  return true;
+}
+
+// BEM is an immutable simulated response. Keep it separate from measured
+// inputs, analysis settings, target snapshots, and the host delay.
+export function applyBem(id:string,model:import("../lib/bem").Bem|null,stamp:string) {
+  const i=bandIndex(id);
+  if (i<0 || stamp!==geometryStamp() || !separateHistoryEdits()) return false;
+  pushHistory("BEM");
+  batch(()=>{
+    setState("bands",i,"bem",undefined);
+    if (model) setState("bands",i,"bem",unwrap(model));
+    markSettingsDirty();
+  });
+  return true;
+}
+
 export function addBand() {
   pushHistory("Add band");
   const prev = captureLayout();
@@ -360,6 +415,7 @@ export function addBand() {
     // pair used to be relinked here, so a pair the user had unlinked was
     // linked again and its neighbour's crossover rewritten.
     if (state.bands.length > 0) setState("bands", state.bands.length - 1, "linkedToNext", true);
+    if(state.hqp)setState("hqp",undefined);
     setState("bands", (prev) => [...prev, band]);
     setState("nextBandNum", num + 1);
     setState("activeBandId", band.id);
@@ -375,11 +431,11 @@ export function addBand() {
 // Measurements are immutable (the eval cache keys them by identity), so
 // holding the reference is enough.
 const parkedHeavy = new Map<string, Pick<BandState,
-  "measurement" | "measurementFile" | "settings" | "firResult" | "crossNormDb">>();
+  "measurement" | "measurementFile" | "settings" | "rew" | "firResult" | "crossNormDb">>();
 
 function parkHeavy(b: BandState) {
   parkedHeavy.set(b.id, {
-    measurement: b.measurement, measurementFile: b.measurementFile,
+    measurement: b.measurement, measurementFile: b.measurementFile, rew:b.rew,
     settings: b.settings ? JSON.parse(JSON.stringify(b.settings)) : null,
     firResult: b.firResult, crossNormDb: b.crossNormDb,
   });
@@ -398,6 +454,21 @@ function pruneParked() {
 /** Test hook: how many removed bands are parked. */
 export function _parkedCount(): number { return parkedHeavy.size; }
 
+// A trim belongs to an ordered pair. Removing a driver or breaking an
+// adjacency must also remove the other half of the correction. The caller
+// has already captured one undo entry for the whole layout change.
+function pruneDisconnectedTrims() {
+  const bands=state.bands;
+  for(let i=0;i<bands.length;i++){
+    const ts=bands[i].phaseTrims;
+    if(!ts?.length)continue;
+    const keep=ts.filter(t=>
+      (i>0 && t.edge===JSON.stringify([bands[i-1].id,bands[i].id])) ||
+      (i+1<bands.length && t.edge===JSON.stringify([bands[i].id,bands[i+1].id])));
+    if(keep.length!==ts.length)setState("bands",i,"phaseTrims",keep);
+  }
+}
+
 export function removeBand(id: string) {
   if (state.bands.length <= 1) return; // нельзя удалить последнюю полосу
   const idx = bandIndex(id);
@@ -413,7 +484,15 @@ export function removeBand(id: string) {
     if (idx > 0 && state.bands[idx - 1].linkedToNext && !state.bands[idx].linkedToNext) {
       setState("bands", idx - 1, "linkedToNext", false);
     }
+    if(state.hqp)setState("hqp",undefined);
+    if(state.room?.links?.length)setState("room","links",state.room.links.filter(x=>x.band_id!==id));
     setState("bands", (prev) => prev.filter((b) => b.id !== id));
+    if (state.geometry) {
+      const remaining=withoutBand(unwrap(state.geometry),id);
+      setState("geometry",undefined);
+      if(remaining)setState("geometry",remaining);
+    }
+    pruneDisconnectedTrims();
     // Если удалили активную полосу — переключаемся на первую
     if (state.activeBandId === id) {
       setState("activeBandId", state.bands[0]?.id ?? SUM_ID);
@@ -509,8 +588,11 @@ export function moveBand(fromIdx: number, toIdx: number) {
     }
   }
 
-  setState("bands", bands);
-  markDirty();
+  batch(()=>{
+    setState("bands", bands);
+    pruneDisconnectedTrims();
+    markDirty();
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -521,10 +603,26 @@ export function moveBand(fromIdx: number, toIdx: number) {
 // Per-band: measurement
 // ---------------------------------------------------------------------------
 
+// Never silently attach changed data to the old physical positions.
+function unlinkRoomInputs(id:string,invalid:(key:string)=>boolean) {
+  const links=state.room?.links;
+  if(!links?.some(x=>x.band_id===id))return;
+  setState("room","links",links.map(l=>{
+    if(l.band_id!==id)return l;
+    const clean=(k?:string)=>k&&!invalid(k)?k:undefined;
+    const a=clean(l.a);
+    return {...l,a,b:a?clean(l.b):undefined,repeat:a?clean(l.repeat):undefined};
+  }));
+}
 export function setBandMeasurement(bandId: string, m: Measurement) {
   const idx = bandIndex(bandId);
   if (idx < 0) return;
   batch(() => {
+    unlinkRoomInputs(bandId,k=>k==="file");
+    // File/merge input becomes the primary. Saved REW sources remain available.
+    const traces=state.bands[idx].rew;
+    if(traces?.length)setState("bands",idx,"rew",unwrap(traces).map(t=>t.role==="primary"?{...t,role:"stored" as const}:t));
+    setState("bands", idx, "measurement", null);
     setState("bands", idx, "measurement", m);
     // b141.103 (audit 3.18): the project file belonged to the previous
     // measurement — cleared until the new one is copied in (a failed copy
@@ -540,14 +638,41 @@ export function setBandMeasurement(bandId: string, m: Measurement) {
 export function replaceBandMeasurement(bandId: string, m: Measurement) {
   const idx = bandIndex(bandId);
   if (idx < 0) return;
+  unlinkRoomInputs(bandId,k=>k==="file");
   setState("bands", idx, "measurement", m);
   markDirty();
+}
+
+/** Replace the whole selection after validation. Keep REW phases relative
+ * to the imported t=0, independently of the driver's host delay. */
+export function setBandRew(id:string,traces:import("../lib/rew").RewTrace[],replace:boolean){
+  const i=bandIndex(id);
+  if(i<0)return;
+  const base=traces.find(t=>t.role==="primary");
+  batch(()=>{
+    const prior=unwrap(state.bands[i].rew??[]);
+    unlinkRoomInputs(id,k=>k==="file"?!!base:!traces.some(t=>t.uuid===k&&prior.some(
+      old=>old.uuid===k&&old.measurement===unwrap(t.measurement))));
+    setState("bands",i,"rew",traces.length?traces:undefined);
+    if(replace&&base){
+      setState("bands",i,"measurement",null);
+      setState("bands",i,"measurement",{...base.measurement});
+      setState("bands",i,"measurementFile",null);
+      setState("bands",i,"settings",null);
+      setState("bands",i,"settings",defaultSettings());
+      setState("bands",i,"firResult",null);
+      setNeedAutoFit(true);
+    }
+    markDirty();
+  });
 }
 
 export function clearBandMeasurement(bandId: string) {
   const idx = bandIndex(bandId);
   if (idx < 0) return;
   batch(() => {
+    unlinkRoomInputs(bandId,()=>true);
+    setState("bands", idx, "rew", undefined);
     setState("bands", idx, "measurement", null);
     setState("bands", idx, "measurementFile", null);
     setState("bands", idx, "settings", null);
@@ -891,7 +1016,11 @@ export function clearBandPeqBands(bandId: string) {
 export function setBandPeqOptimizedTarget(bandId: string, snapshot: PeqOptimizedTarget | null) {
   const idx = bandIndex(bandId);
   if (idx < 0) return;
-  setState("bands", idx, "peqOptimizedTarget", snapshot);
+  // Solid merges object writes. A new fit must drop obsolete optional keys.
+  batch(() => {
+    setState("bands", idx, "peqOptimizedTarget", null);
+    if (snapshot) setState("bands", idx, "peqOptimizedTarget", snapshot);
+  });
   markDirty();
 }
 
@@ -998,7 +1127,15 @@ export function setBandAnalysisDismissed(bandId: string, dismissed: boolean) {
   markDirty();
 }
 
-/** Set per-band alignment delay (seconds). Visual-only, used in SUM phase alignment. */
+export function setPhaseTrims(id: string, trims: import("../lib/phase-fit").PhaseTrim[]) {
+  const i = bandIndex(id);
+  if (i < 0) return;
+  pushHistory("Phase trim");
+  setState("bands", i, "phaseTrims", trims.map(t => ({...t})));
+  markDirty();
+}
+
+/** Host delay, positive is late. */
 export function setAlignmentDelay(bandId: string, seconds: number) {
   const idx = bandIndex(bandId);
   if (idx < 0) return;
@@ -1219,15 +1356,25 @@ export function _captureBandsLight(label: string): HistoryEntry {
     inverted: b.inverted,
     linkedToNext: b.linkedToNext,
     alignmentDelay: b.alignmentDelay,
+    phaseTrims: b.phaseTrims?.map(t => ({...t})),
     color: b.color,
     exclusionZones: JSON.parse(JSON.stringify(b.exclusionZones)),
     peqOptimizedTarget: b.peqOptimizedTarget
       ? JSON.parse(JSON.stringify(b.peqOptimizedTarget))
       : null,
+    bem:b.bem?unwrap(b.bem):undefined,
+    ...(label==="REW measurements"?{source:{
+      measurement:b.measurement?{...unwrap(b.measurement)}:null,
+      measurementFile:b.measurementFile,rew:b.rew?unwrap(b.rew):undefined,
+      settings:b.settings?structuredClone(unwrap(b.settings)):null,
+    }}:{}),
     smoothing: b.settings?.smoothing ?? null,
   }));
   return {
     bands: lightBands,
+    room: state.room?structuredClone(unwrap(state.room)):undefined,
+    hqp: state.hqp?structuredClone(unwrap(state.hqp)):undefined,
+    geometry: state.geometry?structuredClone(unwrap(state.geometry)):undefined,
     activeBandId: state.activeBandId,
     nextBandNum: state.nextBandNum,
     label,
@@ -1244,7 +1391,8 @@ export function _applyBandsLight(entry: HistoryEntry): void {
     const keep = new Set(entry.bands.map((lb) => lb.id));
     for (const b of state.bands) if (!keep.has(b.id)) parkHeavy(b);
     const newBands: BandState[] = entry.bands.map((lb) => {
-      const cur = currentById.get(lb.id) ?? parkedHeavy.get(lb.id);
+      const prev = currentById.get(lb.id) ?? parkedHeavy.get(lb.id);
+      const cur = lb.source?{...prev,...lb.source,firResult:null}:prev;
       const target = JSON.parse(JSON.stringify(lb.target)) as TargetCurve;
       const peqBands = JSON.parse(JSON.stringify(lb.peqBands));
       const exclusionZones = JSON.parse(JSON.stringify(lb.exclusionZones));
@@ -1256,6 +1404,8 @@ export function _applyBandsLight(entry: HistoryEntry): void {
         name: lb.name,
         measurement: cur?.measurement ?? null,
         measurementFile: cur?.measurementFile ?? null,
+        rew: cur?.rew,
+        bem: lb.bem,
         settings: cur?.settings ?? null,
         target,
         targetEnabled: lb.targetEnabled,
@@ -1268,8 +1418,20 @@ export function _applyBandsLight(entry: HistoryEntry): void {
         crossNormDb: cur?.crossNormDb ?? 0,
         color: lb.color,
         alignmentDelay: lb.alignmentDelay,
+        phaseTrims: lb.phaseTrims?.map(t => ({...t})),
       };
     });
+    // Reconcile must not mutate the arrays retained by undo/redo.
+    if(entry.label==="BEM"){
+      for(let i=0;i<state.bands.length;i++)setState("bands",i,"bem",undefined);
+    }
+    if(entry.label==="REW measurements"){
+      for(let i=0;i<state.bands.length;i++){
+        setState("bands",i,"measurement",null);
+        setState("bands",i,"settings",null);
+        setState("bands",i,"rew",undefined);
+      }
+    }
     // Build a plain AppState literal (no spread of store proxy).
     setState(reconcile({
       bands: newBands,
@@ -1278,6 +1440,9 @@ export function _applyBandsLight(entry: HistoryEntry): void {
       showMag: state.showMag,
       showTarget: state.showTarget,
       nextBandNum: entry.nextBandNum,
+      room: entry.room?structuredClone(entry.room):undefined,
+      hqp: entry.hqp?structuredClone(entry.hqp):undefined,
+      geometry: entry.geometry?structuredClone(entry.geometry):undefined,
     }));
     entry.bands.forEach((lb, i) => {
       if (lb.smoothing && isSmoothingMode(lb.smoothing) && state.bands[i].settings

@@ -130,6 +130,48 @@ fn is_comment(line: &str) -> bool {
 const MAX_ABS_LEVEL_DB: f64 = 500.0;
 const MAX_ABS_PHASE_DEG: f64 = 1.0e7;
 
+// Only parse structured REW headers. Never infer placement or timing from a filename.
+fn rew_metadata(text: &str) -> MeasurementMetadata {
+    let mut m = MeasurementMetadata::default();
+    let (mut acoustic, mut loopback, mut none) = (false, false, false);
+    for line in text.lines().take(256) {
+        let line = line.trim();
+        if line.is_empty() { continue; }
+        if !is_comment(line) { break; }
+        let Some((field, value)) = line.strip_prefix('*').and_then(|x| x.split_once(':')) else { continue };
+        let v = value.trim().to_ascii_lowercase();
+        let field = field.trim().to_ascii_lowercase();
+        let delay = field == "note" && v.starts_with("delay ");
+        if field == "format" || delay || field == "timing reference" {
+            acoustic |= v.contains("acoustic timing reference") || v.contains("relative to acoustic reference")
+                || (field == "timing reference" && v == "acoustic");
+            loopback |= v.contains("loopback as a timing reference") || v.contains("loopback timing reference")
+                || v.contains("relative to loopback") || (field == "timing reference" && v == "loopback");
+            none |= v.contains("no timing reference") || v.contains("without a timing reference")
+                || (field == "timing reference" && v == "none");
+        }
+        if delay {
+            let mut fields = v.split_whitespace().skip(1);
+            let number = fields.next().and_then(|n| parse_number(n,true));
+            if fields.next()==Some("ms") {
+                m.rew_delay_ms=number.filter(|n| n.is_finite() && n.abs()<=1e6);
+            }
+        }
+        if field=="smoothing" {
+            if let Some(n)=v.strip_suffix(" octave").and_then(|x|x.strip_prefix("1/")) {
+                m.smoothing=n.parse::<f64>().ok().filter(|x| (1.0..=1024.0).contains(x)).map(|x|1./x);
+            }
+        }
+    }
+    m.timing_reference = match (acoustic,loopback,none) {
+        (true,false,false)=>Some("Acoustic".into()),
+        (false,true,false)=>Some("Loopback".into()),
+        (false,false,false)|(false,false,true)=>None,
+        _=>Some("Conflict".into()),
+    };
+    m
+}
+
 /// Parse REW .txt frequency response export.
 ///
 /// Format:
@@ -265,7 +307,7 @@ pub fn parse_rew_txt(content: &str) -> Result<Measurement, AppError> {
         freq,
         magnitude,
         phase,
-        metadata: MeasurementMetadata::default(),
+        metadata: rew_metadata(&normalized),
     })
 }
 
@@ -518,4 +560,20 @@ mod tests {
         assert!((unwrapped[1] - 190.0).abs() < 1e-6);
         assert!((unwrapped[2] - 350.0).abs() < 1e-6);
     }
+}
+
+
+#[test]
+fn rew_reference_and_delay_are_descriptive_only() {
+    let raw = "20 81 3\n21 82 7\n22 80 1";
+    let a = parse_rew_txt(&format!("* Format: 1 sweep using an acoustic timing reference\r* Note: Delay -123.6541 ms relative to Acoustic reference\r* Smoothing: 1/48 octave\r{raw}")).unwrap();
+    assert_eq!(a.metadata.timing_reference.as_deref(),Some("Acoustic"));
+    assert_eq!(a.metadata.rew_delay_ms,Some(-123.6541));
+    assert_eq!(a.metadata.smoothing,Some(1./48.));
+    let b = parse_rew_txt(&format!("* Format: 1 sweep using a loopback as a timing reference\n{raw}")).unwrap();
+    assert_eq!(b.metadata.timing_reference.as_deref(),Some("Loopback"));
+    assert_eq!(a.phase,b.phase);
+    assert_eq!(a.magnitude,b.magnitude);
+    assert_eq!(parse_rew_txt(&format!("* Measurement: acoustic timing reference\n{raw}")).unwrap().metadata.timing_reference,None);
+    assert_eq!(parse_rew_txt(&format!("* Format: using an acoustic timing reference\n* Note: Delay 1 ms relative to Loopback\n{raw}")).unwrap().metadata.timing_reference.as_deref(),Some("Conflict"));
 }

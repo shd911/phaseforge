@@ -13,6 +13,15 @@ use crate::target::TargetCurve;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProjectFile {
+    // Unfinished wizard only. Not part of the validated HQPlayer signal path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setup_draft: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub room: Option<crate::fdtd::Room>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hqp: Option<crate::hqp::Routing>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub geometry: Option<crate::geometry::Geometry>,
     pub version: u32,
     /// b141.10 convention marker: `Some(true)` means the alignment delays in
     /// this file use "positive = plays later" (HQPlayer parity). Absent means a
@@ -107,12 +116,16 @@ pub struct ProjectFile {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BandData {
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub bem: Option<crate::project_inputs::Bem>,
     pub id: String,
     pub name: String,
     pub measurement: Option<Measurement>,
     /// v2: relative filename of measurement in project folder (measurement data loaded from file)
     #[serde(default)]
     pub measurement_file: Option<String>,
+    #[serde(default,skip_serializing_if="Vec::is_empty")]
+    pub rew: Vec<crate::rew::Trace>,
     pub settings: Option<SettingsData>,
     pub target: TargetCurve,
     pub target_enabled: bool,
@@ -128,6 +141,8 @@ pub struct BandData {
     pub color: Option<String>,
     #[serde(default)]
     pub alignment_delay: Option<f64>,
+    #[serde(default,skip_serializing_if="Vec::is_empty")]
+    pub phase_trims: Vec<crate::fir::studio::Trim>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub peq_optimized_target: Option<PeqOptimizedTargetData>,
 }
@@ -154,6 +169,23 @@ pub struct PeqOptimizedTargetData {
     /// (opaque to Rust; read by `peqStale`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub measurement_key: Option<String>,
+    // Fit provenance is optional so a legacy snapshot remains unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fit: Option<PeqFitSettings>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PeqFitSettings {
+    pub measurement_name: Option<String>,
+    pub hybrid: bool,
+    pub smooth: bool,
+    pub range: Option<[f64; 2]>,
+    pub floor: f64,
+    pub boost_floor: f64,
+    pub max_filters: usize,
+    pub tolerance: f64,
+    pub regularization: f64,
+    pub taps: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -200,7 +232,7 @@ fn default_tab() -> String { "measurements".to_string() }
 // IPC commands
 // ---------------------------------------------------------------------------
 
-const MAX_VERSION: u32 = 2;
+const MAX_VERSION: u32 = 11;
 
 /// b141.6 (audit): shared guard for every command that WRITES to a path
 /// received from the webview. The commands accept arbitrary absolute paths
@@ -274,10 +306,26 @@ pub(crate) fn validate_write_target(path: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn validate_routing(project:&ProjectFile)->Result<(),String>{
+    if let Some(room)=&project.room {
+        if !(8..=11).contains(&project.version){return Err("Room simulation requires Studio v8".into())}
+        room.validate_project(project.version,&project.bands.iter().map(|b|b.id.as_str()).collect::<Vec<_>>())?;
+    }
+    if let Some(q)=&project.hqp {
+        if !(7..=11).contains(&project.version){return Err("HQPlayer routing requires Studio v7".into())}
+        q.validate(&project.bands.iter().map(|b|b.id.as_str()).collect::<Vec<_>>())?;
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn save_project(path: String, project: ProjectFile) -> Result<(), String> {
     info!("save_project: {}", path);
     validate_write_target(&path)?;
+    validate_routing(&project)?;
+    crate::geometry::validate(&project)?;
+    crate::project_inputs::validate(&project)?;
+    for band in &project.bands { crate::rew::validate_band(band,project.version)?; }
     let json = serde_json::to_string_pretty(&project)
         .map_err(|e| format!("Serialization error: {e}"))?;
     write_atomic(std::path::Path::new(&path), json.as_bytes())
@@ -360,6 +408,9 @@ pub(crate) fn validate_project(project: &ProjectFile) -> Result<(), String> {
             project.version, MAX_VERSION
         ));
     }
+    validate_routing(project)?;
+    crate::geometry::validate(project)?;
+    crate::project_inputs::validate(project)?;
     let taps = project.export_taps;
     if !crate::fir::taps_valid(taps as usize) {
         return Err(format!(
@@ -406,6 +457,7 @@ pub(crate) fn validate_project(project: &ProjectFile) -> Result<(), String> {
         for f in [&band.target.high_pass, &band.target.low_pass].into_iter().flatten() {
             validate_filter_config(&band.name, f)?;
         }
+        crate::fir::studio::validate(&band.phase_trims)?;
         if let Some(d) = band.alignment_delay {
             if !(d.is_finite() && d.abs() <= 10.0) {
                 return Err(format!("band '{}': alignment_delay {} s is out of range (-10..10)", band.name, d));
@@ -432,6 +484,7 @@ pub(crate) fn validate_project(project: &ProjectFile) -> Result<(), String> {
                 }
             }
         }
+        crate::rew::validate_band(band,project.version)?;
         if let Some(m) = &band.measurement {
             let n = m.freq.len();
             if n < 2 {
@@ -499,16 +552,9 @@ pub async fn create_project_folder(parent_dir: String, project_name: String) -> 
 
     let folder = std::path::PathBuf::from(&parent_dir).join(&safe_name);
     validate_write_target(&folder.to_string_lossy())?;
-    if folder.exists() {
-        return Err(format!("Folder already exists: {}", folder.display()));
-    }
-    std::fs::create_dir_all(&folder)
-        .map_err(|e| format!("Cannot create folder: {e}"))?;
-    // Create standard sub-directories
-    for sub in &["inbox", "target", "export"] {
-        std::fs::create_dir_all(folder.join(sub))
-            .map_err(|e| format!("Cannot create {sub}/ folder: {e}"))?;
-    }
+    // Atomically reserve the project name. Never reuse a pre-existing directory.
+    std::fs::create_dir(&folder).map_err(|e| format!("Cannot create folder {}: {e}", folder.display()))?;
+    crate::project_folders::ensure(&folder)?;
     let path = folder.to_string_lossy().to_string();
     info!("create_project_folder: {}", path);
     Ok(path)
@@ -543,6 +589,10 @@ fn paths_resolve_to_same_file(source: &std::path::Path, dest: &std::path::Path) 
 /// again yields the same file). Returns the file name chosen.
 #[tauri::command]
 pub async fn copy_into_project_unique(source_path: String, dest_dir: String) -> Result<String, String> {
+    copy_unique(&source_path, std::path::Path::new(&dest_dir), &[".txt",".frd",".csv"])
+}
+
+pub(crate) fn copy_unique(source_path: &str, dir: &std::path::Path, extensions: &[&str]) -> Result<String, String> {
     if source_path.starts_with("\\\\") || source_path.contains('\0') {
         return Err("invalid source path".into());
     }
@@ -561,10 +611,9 @@ pub async fn copy_into_project_unique(source_path: String, dest_dir: String) -> 
         Some(i) if i > 0 => (&base[..i], &base[i..]),
         _ => (base, ""),
     };
-    if !matches!(ext.to_ascii_lowercase().as_str(), ".txt" | ".frd" | ".csv") {
-        return Err(format!("unsupported measurement file extension '{ext}' in {base}"));
+    if !extensions.contains(&ext.to_ascii_lowercase().as_str()) {
+        return Err(format!("unsupported file extension '{ext}' in {base}"));
     }
-    let dir = std::path::Path::new(&dest_dir);
     for k in 1..=9999u32 {
         let name = if k == 1 { base.to_string() } else { format!("{stem}_{k}{ext}") };
         let dest = dir.join(&name);
@@ -572,14 +621,14 @@ pub async fn copy_into_project_unique(source_path: String, dest_dir: String) -> 
         validate_write_target(&dest_str)?;
         if !dest.exists() {
             info!("copy_into_project_unique: {} -> {}", source_path, dest_str);
-            std::fs::copy(source, &dest).map_err(|e| format!("Copy error: {e}"))?;
+            copy_new_file(source, &dest)?;
             return Ok(name);
         }
         if paths_resolve_to_same_file(source, &dest) || files_identical(source, &dest) {
             return Ok(name);
         }
     }
-    Err(format!("no free file name for {base} in {dest_dir}"))
+    Err(format!("no free file name for {base} in {}", dir.display()))
 }
 
 fn files_identical(a: &std::path::Path, b: &std::path::Path) -> bool {
@@ -604,42 +653,55 @@ pub fn ensure_dir(path: String) -> Result<(), String> {
     Ok(())
 }
 
-/// Copy all top-level files from source_dir into dest_dir (non-recursive).
-/// Skips subdirectories. Creates dest_dir if it doesn't exist.
+fn copy_new_file(src: &std::path::Path, dst: &std::path::Path) -> Result<(),String> {
+    let mut input=std::fs::File::open(src).map_err(|e| e.to_string())?;
+    let mut output=std::fs::OpenOptions::new().create_new(true).write(true).open(dst)
+        .map_err(|e|format!("{}: {e}", dst.display()))?;
+    if let Err(e)=std::io::copy(&mut input,&mut output) {
+        drop(output);
+        let _=std::fs::remove_file(dst);
+        return Err(format!("{}: {e}",dst.display()));
+    }
+    Ok(())
+}
+
+/// Save As uses only managed data folders. Never follow links or copy into a descendant.
 #[tauri::command]
 pub async fn copy_dir_contents(source_dir: String, dest_dir: String) -> Result<u32, String> {
+    use std::{fs, path::Path};
     validate_write_target(&dest_dir)?;
-    let src = std::path::Path::new(&source_dir);
-    let dst = std::path::Path::new(&dest_dir);
-    if !src.is_dir() {
-        return Ok(0); // source doesn't exist or isn't a dir — nothing to copy
+    let src=Path::new(&source_dir);
+    let dst=Path::new(&dest_dir);
+    match fs::symlink_metadata(src) {
+        Err(e) if e.kind()==std::io::ErrorKind::NotFound=>return Ok(0),
+        Err(e)=>return Err(e.to_string()),
+        Ok(m) if !m.is_dir()=>return Err(format!("Not a regular folder: {}",src.display())),
+        _=>{}
     }
-    std::fs::create_dir_all(dst).map_err(|e| format!("Cannot create {}: {e}", dst.display()))?;
-    let mut count = 0u32;
-    for entry in std::fs::read_dir(src).map_err(|e| format!("Read dir error: {e}"))? {
-        let entry = entry.map_err(|e| format!("Dir entry error: {e}"))?;
-        let ft = entry.file_type().map_err(|e| format!("File type error: {e}"))?;
-        if ft.is_symlink() || !ft.is_file() {
-            continue;
-        }
-        let dest_file = dst.join(entry.file_name());
-        // b141.131 (external audit 2026-10-29): a checked folder is not a checked
-        // file — `.zshrc` in the source would land in the home folder. Hidden
-        // files (.DS_Store) are not project content anyway.
-        if validate_write_target(&dest_file.to_string_lossy()).is_err() {
-            continue;
-        }
-        // b139.5.2: same self-copy guard — when source_dir == dest_dir the
-        // entries resolve to themselves and std::fs::copy would zero them.
-        if paths_resolve_to_same_file(&entry.path(), &dest_file) {
-            count += 1;
-            continue;
-        }
-        std::fs::copy(entry.path(), &dest_file)
-            .map_err(|e| format!("Copy error {}: {e}", entry.path().display()))?;
-        count += 1;
+    fs::create_dir_all(dst).map_err(|e|e.to_string())?;
+    let from=fs::canonicalize(src).map_err(|e|e.to_string())?;
+    let to=fs::canonicalize(dst).map_err(|e|e.to_string())?;
+    if from!=to && (to.starts_with(&from)||from.starts_with(&to)) {
+        return Err("Project folders cannot overlap".into())
     }
-    info!("copy_dir_contents: {} -> {} ({} files)", source_dir, dest_dir, count);
+    let mut count=0;
+    let mut work=vec![(src.to_owned(),dst.to_owned())];
+    while let Some((a,b))=work.pop(){
+        for entry in fs::read_dir(&a).map_err(|e|e.to_string())? {
+            let entry=entry.map_err(|e|e.to_string())?;
+            let kind=entry.file_type().map_err(|e|e.to_string())?;
+            if kind.is_symlink() || entry.file_name().to_string_lossy().starts_with('.') {continue}
+            let dest=b.join(entry.file_name());
+            validate_write_target(&dest.to_string_lossy())?;
+            if kind.is_dir(){
+                if from!=to {fs::create_dir(&dest).map_err(|e|format!("{}: {e}",dest.display()))?;}
+                work.push((entry.path(),dest));
+            }else if kind.is_file(){
+                if from!=to {copy_new_file(&entry.path(),&dest)?;}
+                count+=1;
+            }
+        }
+    }
     Ok(count)
 }
 
@@ -860,6 +922,21 @@ mod tests {
         );
         let p: ProjectFile = serde_json::from_str(&bad_shelf).unwrap();
         assert!(validate_project(&p).unwrap_err().contains("low_shelf"));
+    }
+
+    #[test]
+    fn passive_setup_draft_round_trip() {
+        let mut project: ProjectFile = serde_json::from_value(serde_json::json!({
+            "version": 2, "app_name":"PhaseForge", "bands": [],
+            "active_band_id": "__sum__", "show_phase":true, "show_mag":true,
+            "show_target":true, "next_band_num": 1
+        })).unwrap();
+        assert!(serde_json::to_value(&project).unwrap().get("setup_draft").is_none());
+        let draft = serde_json::json!({"routing":{"outputs":8,"rows":[{"left":"5","right":"6"}]},"rate":176400});
+        project.setup_draft = Some(draft.clone());
+        let loaded: ProjectFile = serde_json::from_slice(&serde_json::to_vec(&project).unwrap()).unwrap();
+        assert_eq!(loaded.setup_draft, Some(draft));
+        assert!(loaded.hqp.is_none());
     }
 
     #[test]

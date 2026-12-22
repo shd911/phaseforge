@@ -106,7 +106,7 @@ export async function toggleBandMeasurementDelay(bandId: string): Promise<void> 
       "remove_measurement_delay",
       { freq: meas.freq, magnitude: meas.magnitude, phase: origPhase, sampleRate: meas.sample_rate },
     );
-    if (!findBand(bandId)) return;
+    if (findBand(bandId)?.measurement!==meas) return;
     setBandDelayInfo(bandId, delay, distance);
     markBandDelayRemoved(bandId, newPhase);
   } catch (e) {

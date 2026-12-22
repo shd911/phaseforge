@@ -22,6 +22,7 @@ mod lma;
 mod greedy;
 pub mod q_envelope;
 pub mod net_decay;
+pub mod assess;
 
 pub use types::*;
 pub use biquad::{apply_peq, peq_band_response, apply_peq_complex};

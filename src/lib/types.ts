@@ -1,4 +1,6 @@
 export interface MeasurementMetadata {
+  timing_reference?: "Acoustic"|"Loopback"|"Conflict"|null;
+  rew_delay_ms?: number|null;
   date: string | null;
   mic: string | null;
   notes: string | null;
@@ -263,6 +265,19 @@ export interface PeqOptimizedTarget {
    *  was fitted to (`measurementKey`). A new measurement in the band makes
    *  the fit stale. Optional: older snapshots lack it (not stale). */
   measurement_key?: string;
+  /** Optional for older files. Never infer a historical setting from today's project. */
+  fit?: {
+    measurement_name: string | null;
+    hybrid: boolean;
+    smooth: boolean;
+    range: [number, number] | null;
+    floor: number;
+    boost_floor: number;
+    max_filters: number;
+    tolerance: number;
+    regularization: number;
+    taps: number;
+  };
 }
 
 /** Content fingerprint of a measurement's magnitude (what the optimizer

@@ -8,7 +8,7 @@ import { invoke } from "@tauri-apps/api/core";
 
 export type Lang = "ru" | "en";
 
-const KEY = "phaseforge.lang";
+const KEY = "studio.lang";
 
 function initial(): Lang {
   try { return localStorage.getItem(KEY) === "en" ? "en" : "ru"; } catch { return "ru"; }

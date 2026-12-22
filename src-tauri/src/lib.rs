@@ -1,3 +1,4 @@
+pub mod mcp;
 pub mod analysis;
 pub mod dsp;
 pub mod error;
@@ -6,9 +7,21 @@ pub mod applog;
 pub mod fir;
 pub mod i18n;
 pub mod io;
+pub mod rew;
+pub mod hqp;
+pub mod fdtd;
+mod hqp_template;
+#[cfg(target_os = "macos")]
+mod player_link;
+mod mac_registry;
+pub mod geometry;
+pub mod project_inputs;
 pub mod peq;
 pub mod phase;
 pub mod project;
+mod project_folders;
+mod project_files;
+mod measurement_assets;
 mod quit_guard;
 pub mod recent;
 pub mod snapshots;
@@ -256,6 +269,27 @@ async fn preview_baffle_step(config: BaffleConfig) -> Result<BaffleStepPreview, 
 // tests; peq::auto_peq_above_lp was removed in b141.101.
 
 #[tauri::command]
+async fn joint_peq_pool(request: peq::assess::Request) -> Result<peq::assess::JointPool, String> {
+    tauri::async_runtime::spawn_blocking(move || peq::assess::assess_pool(request,true))
+        .await.map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn joint_fir(
+    target: target::TargetCurve, peq: Vec<peq::PeqBand>, settings: fir::band::BandFirSettings,
+    trims: Vec<fir::studio::Trim>, freq: Vec<f64>, zone_ms:f64
+) -> Result<fir::studio::Inspection,String> {
+    tauri::async_runtime::spawn_blocking(move || fir::studio::inspect(&target,&peq,&settings,&trims,&freq,zone_ms))
+        .await.map_err(|e|e.to_string())?
+}
+
+#[tauri::command]
+async fn assess_peq(request: peq::assess::Request) -> Result<peq::assess::Assessment, String> {
+    tauri::async_runtime::spawn_blocking(move || peq::assess::assess(request))
+        .await.map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 async fn auto_peq_lma(
     freq: Vec<f64>,
     measurement_mag: Vec<f64>,
@@ -386,10 +420,29 @@ async fn generate_band_fir(
     peq: Vec<peq::PeqBand>,
     settings: fir::band::BandFirSettings,
     omit_impulse: Option<bool>,
+    phase_trims: Option<Vec<fir::studio::Trim>>,
+    inspect_at: Option<Vec<f64>>,
 ) -> Result<fir::band::BandFirResult, String> {
     info!("generate_band_fir: taps={}, sr={}, peq={}", settings.taps, settings.sample_rate, peq.len());
-    fir::band::generate_band_fir(&target, &peq, &settings, omit_impulse == Some(true))
-        .map_err(|e| e.to_string())
+    let ts = phase_trims.unwrap_or_default();
+    let omit = omit_impulse == Some(true);
+    let mut r = fir::band::generate_band_fir(&target, &peq, &settings, omit && ts.is_empty() && inspect_at.is_none())
+        .map_err(|e| e.to_string())?;
+    fir::studio::apply(&mut r, &ts)?;
+    if let Some(freq) = inspect_at {
+        if freq.len() > 16384 || freq.iter().any(|f| !f.is_finite() || *f < 0.) || r.fir.impulse.is_empty() {
+            return Err("Invalid phase preview grid".to_string());
+        }
+        let (mag, ph) = fir::studio::response(&r.fir.impulse, r.fir.wav_delay_samples, r.fir.sample_rate, &freq);
+        r.fir.realized_mag = mag;
+        r.fir.realized_phase = ph;
+        r.freq = freq;
+        r.dev_mag.clear();
+        r.dev_phase.clear();
+        r.fir.impulse.clear();
+    }
+    if omit { r.fir.impulse.clear(); }
+    Ok(r)
 }
 
 /// b141.70: the Gaussian / subsonic minimum-phase terms of a target (degrees
@@ -432,13 +485,13 @@ async fn compute_peq_net_decay(
 }
 
 #[tauri::command]
-async fn export_fir_wav(impulse: Vec<f64>, sample_rate: f64, path: String) -> Result<(), String> {
+async fn export_fir_wav(impulse: Vec<f64>, sample_rate: f64, path: String) -> Result<String, String> {
     info!("export_fir_wav: {} samples, sr={}, path={}", impulse.len(), sample_rate, path);
 
     // Validate path to prevent path traversal attacks
     let p = validate_export_path(&path)?;
 
-    fir::export_wav_f64(&impulse, sample_rate, &p).map_err(|e| e.to_string())
+    fir::export_checked(&impulse, sample_rate, &p).map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
@@ -492,13 +545,21 @@ pub fn run() {
             .init();
     }
 
-    info!("PhaseForge b142.1 starting...");
+    info!("PhaseForge Studio b156 starting...");
     info!("log file: {}", applog::log_path().map(|p| p.display().to_string()).unwrap_or_else(|| "—".into()));
 
-    tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    #[cfg(unix)]
+    let builder = builder.manage(mcp::Bridge::default());
+    builder
         .plugin(tauri_plugin_dialog::init())
         .manage(AppCloseState { allow_close: AtomicBool::new(false) })
-        .setup(|app| { quit_guard::install(app.handle()); Ok(()) })
+        .setup(|app| {
+            quit_guard::install(app.handle());
+            #[cfg(unix)]
+            mcp::start(app.handle().clone());
+            Ok(())
+        })
         .on_window_event(|window, event| {
             if let WindowEvent::CloseRequested { api, .. } = event {
                 let state: tauri::State<AppCloseState> = window.state();
@@ -509,6 +570,14 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            #[cfg(unix)]
+            mcp::local::mcp_info,
+            #[cfg(unix)]
+            mcp::local::mcp_export_dir,
+            #[cfg(unix)]
+            mcp::local::mcp_reply,
+            #[cfg(unix)]
+            mcp::local::mcp_pending,
             i18n::set_ui_language,
             applog::log_frontend,
             applog::reveal_log_file,
@@ -524,6 +593,9 @@ pub fn run() {
             merge_measurements,
             preview_baffle_step,
             auto_peq_lma,
+            assess_peq,
+            joint_peq_pool,
+            joint_fir,
             compute_peq_complex,
             compute_cross_section,
             generate_band_fir,
@@ -534,12 +606,43 @@ pub fn run() {
             project::save_project,
             project::load_project,
             project::create_project_folder,
+            project_folders::ensure_project_folders,
+            project_files::project_files,
+            project_files::validate_room,
+            project_files::project_measurement,
+            project_files::project_text,
+            project_files::project_image,
+            project_folders::project_folder_status,
+            project_folders::reveal_project_folder,
+            project_folders::add_plan_file,
+            project_folders::save_output_plan,
+            measurement_assets::measurement_asset,
+            measurement_assets::store_hqp_source,
+            measurement_assets::inspect_sweep,
+            project_folders::load_output_plan,
             project::copy_into_project_unique,
             project::check_path_exists,
             project::ensure_dir,
             project::copy_dir_contents,
             export::export_target_txt,
+            rew::capture::rew_capture_check,
+            rew::capture::rew_launch,
+            rew::capture::rew_capture_start,
+            rew::capture::rew_capture_commit,
+            rew::capture::rew_capture_ready,
+            rew::capture::rew_capture_finish,
+            hqp::hqp_package,
+            #[cfg(target_os = "macos")]
+            player_link::hqp_agent,
+            mac_registry::player_registry,
+            fdtd::fdtd_simulate,
+            hqp_template::hqp_template_load,
+            hqp_template::hqp_template_store,
+            hqp_template::hqp_template_forget,
+            rew::rew_list,
+            rew::rew_trace,
             recent::load_recent_projects,
+            recent::startup_recent_project,
             recent::add_recent_project,
             recent::clear_recent_projects,
             close_window_now,
@@ -553,3 +656,6 @@ pub fn run() {
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }
+
+#[cfg(all(test, target_os = "macos"))]
+mod stdio_disk_test;

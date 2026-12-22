@@ -3,8 +3,8 @@
 //! `log_frontend`) go to `phaseforge.log` — so a problem can be read back
 //! from the file instead of being copied out of the devtools console.
 //!
-//! macOS: ~/Library/Logs/PhaseForge/, Windows: %LOCALAPPDATA%\PhaseForge\logs\,
-//! elsewhere ~/.local/state/phaseforge/. One previous file is kept
+//! macOS: ~/Library/Logs/PhaseForge Studio/, Windows: %LOCALAPPDATA%\PhaseForge\logs\,
+//! elsewhere ~/.local/state/phaseforge-studio/. One previous file is kept
 //! (`phaseforge.1.log`) when the current one passes 5 MB — at startup and,
 //! since b141.102, during the session.
 
@@ -19,11 +19,11 @@ const MAX_BYTES: u64 = 5 * 1024 * 1024;
 
 pub fn log_dir() -> Option<PathBuf> {
     #[cfg(target_os = "macos")]
-    { std::env::var_os("HOME").map(|h| PathBuf::from(h).join("Library/Logs/PhaseForge")) }
+    { std::env::var_os("HOME").map(|h| PathBuf::from(h).join("Library/Logs/PhaseForge Studio")) }
     #[cfg(target_os = "windows")]
-    { std::env::var_os("LOCALAPPDATA").map(|h| PathBuf::from(h).join("PhaseForge").join("logs")) }
+    { std::env::var_os("LOCALAPPDATA").map(|h| PathBuf::from(h).join("PhaseForge Studio").join("logs")) }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    { std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state/phaseforge")) }
+    { std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state/phaseforge-studio")) }
 }
 
 pub fn log_path() -> Option<PathBuf> {

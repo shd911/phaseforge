@@ -290,6 +290,7 @@ pub fn merge_nf_ff(
                 splice_f, config.blend_octaves, level_offset
             )),
             smoothing: None,
+            ..Default::default()
         },
     };
 
@@ -338,6 +339,7 @@ mod tests {
                 mic: None,
                 notes: None,
                 smoothing: None,
+                ..Default::default()
             },
         }
     }

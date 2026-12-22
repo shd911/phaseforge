@@ -70,6 +70,7 @@ export function bandContentKey(band: BandState): string {
   const enabledPeq = (band.peqBands ?? []).filter((p) => p.enabled);
   return JSON.stringify({
     te: band.targetEnabled,
+    trims: band.phaseTrims,
     t: band.target,
     p: enabledPeq,
     s: band.settings?.smoothing ?? null,

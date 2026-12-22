@@ -25,7 +25,8 @@ describe("i18n", () => {
       expect(label()).toBe("Настройки");
       setLang("en");
       expect(label()).toBe("Settings");
-      expect(localStorage.getItem("phaseforge.lang")).toBe("en");
+      expect(localStorage.getItem("studio.lang")).toBe("en");
+      expect(localStorage.getItem("phaseforge.lang")).toBeNull();
       expect(document.documentElement.lang).toBe("en");
       dispose();
     });

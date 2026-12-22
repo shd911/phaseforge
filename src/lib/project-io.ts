@@ -1,3 +1,4 @@
+import {hasDriverData,modernGeometry} from "./geometry";
 import { invoke } from "@tauri-apps/api/core";
 import { save, open } from "@tauri-apps/plugin-dialog";
 import { createSignal, batch } from "solid-js";
@@ -40,7 +41,11 @@ import type { AppState, BandState, PerMeasurementSettings, FloorBounceConfig, Me
 import type { Measurement, MergeResult } from "../lib/types";
 import { isWindowType, STANDARD_SAMPLE_RATES, STANDARD_TAPS, F_MIN_WORK, F_MAX_WORK } from "../lib/types";
 import { isSmoothingMode } from "../stores/bands";
+import {clearSeries} from "./measurement-series";
 import { clearHistory } from "../stores/history";
+import { startSetup,openMatrixWizard,setPlayback } from "../stores/studio";
+import {validDraft,type SetupDraft} from "./setup-draft";
+import { folders,addPlanFiles } from "./project-folders";
 import { showToast } from "./toast";
 import { L } from "./i18n";
 import { openMeasurementAnalysis } from "../components/MeasurementAnalysisDialog";
@@ -58,6 +63,13 @@ export const [projectName, setProjectName] = createSignal<string | null>(null);
 // ---------------------------------------------------------------------------
 
 export interface ProjectPromptResult {
+  guide?: boolean;
+  planFiles?: string[];
+  outputsNote?: import("./hqp-import").OutputPlan;
+  direct?:boolean;
+  sampleRate?:number;
+  labels?: string[];
+  hqp?: import("./hqp").Routing;
   name: string;
   bandCount: number;
 }
@@ -177,6 +189,10 @@ function isSafePath(p: string): boolean {
 // ---------------------------------------------------------------------------
 
 export interface ProjectFile {
+  setup_draft?: SetupDraft;
+  room?: import("./fdtd").Room;
+  hqp?: import("./hqp").Routing;
+  geometry?: import("./geometry").Geometry;
   version: number;
   /** b141.10: present (true) in projects saved with the positive-is-late
    *  alignment-delay convention. Absent => legacy advance convention,
@@ -221,6 +237,8 @@ export interface ProjectFile {
 }
 
 interface ProjectBand {
+  bem?: import("./bem").Bem;
+  rew?: import("./rew").RewTrace[];
   id: string;
   name: string;
   measurement: any | null;
@@ -234,6 +252,7 @@ interface ProjectBand {
   exclusion_zones?: any[]; // ExclusionZone { startHz, endHz }
   color?: string;
   alignment_delay?: number;
+  phase_trims?: import("./phase-fit").PhaseTrim[];
   peq_optimized_target?: import("./types").PeqOptimizedTarget | null;
 }
 
@@ -295,14 +314,17 @@ function mapSettingsToProject(s: PerMeasurementSettings): ProjectSettings {
 
 function mapBandToProject(b: BandState): ProjectBand {
   const isV2 = projectDir() !== null;
-  if (isV2 && b.measurement && !b.measurementFile) {
+  const fromRew=b.rew?.some(t=>t.role==="primary");
+  if (isV2 && b.measurement && !b.measurementFile&&!fromRew) {
     console.warn(`[Save] Band "${b.name}": measurement present but no measurementFile — embedding data as fallback`);
   }
   return {
     id: b.id,
     name: b.name,
     // v2: only omit embedded data if measurementFile is set (fallback: embed data without leaking local source_path)
-    measurement: isV2 && b.measurementFile
+    ...(b.bem?{bem:b.bem}:{}),
+    ...(b.rew?.length?{rew:b.rew}:{}),
+    measurement: (fromRew&&!b.settings?.delay_removed)||(isV2 && b.measurementFile)
       ? null
       : (b.measurement ? { ...b.measurement, source_path: null } : null),
     measurement_file: isV2 ? b.measurementFile : null,
@@ -315,6 +337,7 @@ function mapBandToProject(b: BandState): ProjectBand {
     exclusion_zones: b.exclusionZones.length > 0 ? b.exclusionZones : undefined,
     color: b.color,
     alignment_delay: b.alignmentDelay ?? 0,
+    ...(b.phaseTrims?.length ? {phase_trims:b.phaseTrims.map(t=>({...t}))} : {}),
     peq_optimized_target: b.peqOptimizedTarget,
   };
 }
@@ -322,7 +345,10 @@ function mapBandToProject(b: BandState): ProjectBand {
 export function buildProjectData(): ProjectFile {
   const isV2 = projectDir() !== null;
   return {
-    version: isV2 ? 2 : 1,
+    ...(appState.geometry?{geometry:appState.geometry}:{}),
+    ...(appState.hqp?{hqp:appState.hqp}:{}),
+    ...(appState.room?{room:appState.room}:{}),
+    version: hasDriverData(appState.geometry)?11:modernGeometry(appState.geometry)?10:appState.room?.links?.length?9:appState.room?8:appState.hqp?7:appState.geometry?.photo || appState.bands.some(b=>b.bem) ? 6 : appState.geometry ? 5 : appState.bands.some(b=>b.rew?.length) ? 4 : appState.bands.some(b=>b.phaseTrims?.length) ? 3 : isV2 ? 2 : 1,
     delay_positive_is_late: true,
     app_name: "PhaseForge",
     project_name: isV2 ? projectName() : null,
@@ -403,7 +429,10 @@ function mapBandFromProject(b: ProjectBand, idx: number): BandState {
   return {
     id: b.id,
     name: b.name,
-    measurement: b.measurement ? { ...b.measurement, source_path: null } : null,
+    rew:b.rew,
+    bem:b.bem,
+    measurement: b.measurement ? { ...b.measurement, source_path: null } :
+      (b.rew?.some(t=>t.role==="primary")?{...b.rew.find(t=>t.role==="primary")!.measurement,source_path:null}:null),
     measurementFile: b.measurement_file ?? null,
     settings: b.settings ? mapSettingsFromProject(b.settings) : null,
     target: {
@@ -420,6 +449,7 @@ function mapBandFromProject(b: ProjectBand, idx: number): BandState {
     crossNormDb: 0,
     color: b.color && HEX_COLOR_RE.test(b.color) ? b.color : MEASUREMENT_COLORS[idx % MEASUREMENT_COLORS.length],
     alignmentDelay: b.alignment_delay ?? 0,
+    phaseTrims:b.phase_trims?.map(t=>({...t})),
     peqOptimizedTarget: b.peq_optimized_target ?? null,
   };
 }
@@ -584,6 +614,9 @@ export async function restoreState(project: ProjectFile, projDir: string | null)
   const newState: AppState = {
     bands,
     activeBandId: project.active_band_id,
+    room:project.room,
+    hqp:project.hqp,
+    geometry: project.geometry,
     showPhase: true,   // always visible (b82.06)
     showMag: true,     // always visible (b82.06)
     showTarget: true,  // always visible (b82.06)
@@ -675,7 +708,7 @@ async function migrateToV2(pfprojPath: string): Promise<void> {
   const info = deriveProjectInfo(pfprojPath);
   const dir = info.dir;
   // Create standard sub-directories alongside the .pfproj file
-  for (const sub of ["inbox", "target", "export"]) {
+  for (const {dir:sub} of folders) {
     await invoke("ensure_dir", { path: `${dir}/${sub}` }).catch(e => console.debug("ensure_dir:", e));
   }
   setProjectDir(dir);
@@ -694,7 +727,7 @@ async function copyPendingMeasurements(): Promise<void> {
   await invoke("ensure_dir", { path: `${dir}/inbox` }).catch(e => console.debug("ensure_dir:", e));
 
   for (const band of appState.bands) {
-    if (band.measurement && !band.measurementFile) {
+    if (band.measurement && !band.measurementFile&&!band.rew?.some(t=>t.role==="primary")) {
       const sourcePath = band.measurement.source_path;
       if (!sourcePath) {
         console.warn(`[Save] Band "${band.name}": measurement has no source_path — data will be embedded in project`);
@@ -742,19 +775,29 @@ export async function newProject(): Promise<void> {
   // 1. Ask project name + band count via HTML modal dialog
   const result = await showProjectNamePrompt();
   if (!result) return; // cancelled
-  const trimmedName = result.name;
-  const bandCount = result.bandCount;
+  const parentDir = await chooseProjectParent(result.name);
+  if(parentDir)await createNewProjectAt(result,parentDir);
+}
 
-  // 2. Pick parent folder via native directory dialog
+export async function chooseProjectParent(trimmedName:string) {
   const parentDir = await open({
     title: L(`Выберите папку для проекта «${trimmedName}»`, `Select location for "${trimmedName}"`),
     directory: true,
     multiple: false,
   });
-  if (!parentDir) return; // cancelled
-  const parentPath = Array.isArray(parentDir) ? parentDir[0] : parentDir;
+  return Array.isArray(parentDir)?parentDir[0]:parentDir;
+}
 
-  // 3. Create project subfolder: parentPath/trimmedName/
+export async function prepareWizard(result:ProjectPromptResult,parentPath:string,initial:SetupDraft){
+  if(writingProject||wizardSession())return;
+  writingProject=true;
+  try{return await createNewProjectAt(result,parentPath,initial)}
+  finally{writingProject=false}
+}
+
+export async function createNewProjectAt(result:ProjectPromptResult,parentPath:string,initial?:SetupDraft){
+  const {name:trimmedName,bandCount}=result;
+  // Reserve the entire tree before discarding the current in-memory project.
   const folderPath = await createFreshProjectFolder(parentPath, trimmedName);
   if (!folderPath) return;
 
@@ -783,6 +826,7 @@ export async function newProject(): Promise<void> {
   const bands: BandState[] = [];
   for (let i = 1; i <= bandCount; i++) {
     const b = createBand(i);
+    if(result.labels?.[i-1])b.name=result.labels[i-1];
     // HP: все кроме первой полосы
     if (i > 1) {
       b.target.high_pass = defaultFilter(crossoverFreqs[i - 2]);
@@ -799,6 +843,7 @@ export async function newProject(): Promise<void> {
 
   const newState: AppState = {
     bands,
+    hqp:result.hqp?{...result.hqp,rows:result.hqp.rows.map((r,i)=>({...r,id:bands[i].id}))}:undefined,
     activeBandId: "__sum__",  // открываем SUM view
     showPhase: true,
     showMag: true,
@@ -806,7 +851,7 @@ export async function newProject(): Promise<void> {
     nextBandNum: bandCount + 1,
   };
   resetAppState(newState);
-  setExportSampleRate(48000);
+  setExportSampleRate(result.sampleRate&&STANDARD_SAMPLE_RATES.includes(result.sampleRate)?result.sampleRate:48000);
   setExportTaps(65536);
   setExportWindow("Blackman");
   // b141.103 (audit 3.7): Standard/Hybrid is a project setting too — a new
@@ -841,19 +886,132 @@ export async function newProject(): Promise<void> {
   const pfprojPath = `${folderPath}/${folderName}.pfproj`;
   setCurrentProjectPath(pfprojPath);
   setIsDirty(false);
-  clearHistory();
+  clearSeries();clearHistory();
 
   // 6. Auto-save initial empty project
   try {
     const project = buildProjectData();
+    if(initial){
+      const routing={...initial.routing,rows:initial.routing.rows.map((r,i)=>({...r,id:bands[i].id}))};
+      project.setup_draft={...initial,routing};
+    }
     await invoke("save_project", { path: pfprojPath, project });
     await invoke("add_recent_project", { path: pfprojPath }).catch(() => {});
+    if(result.outputsNote){
+      const plan={outputs:result.outputsNote.outputs,rows:result.outputsNote.rows.map((row,i)=>({...row,id:bands[i].id}))};
+      try{await invoke("save_output_plan",{projectPath:pfprojPath,plan})}
+      catch(e){showToast(L("Проект создан, но черновик выходов не сохранён.","Project created, but the output draft could not be saved.")+" "+String(e),"warn",0)}
+    }
+    if(result.planFiles?.length)await addPlanFiles(pfprojPath,result.planFiles);
+    if(currentProjectPath()===pfprojPath){
+      if(project.setup_draft){
+        startWizardSession(pfprojPath,project.setup_draft);
+        return true;
+      }
+      setPlayback(result.direct?"direct":"hqp");
+      if(result.guide)startSetup(2);
+      if(result.hqp)openMatrixWizard(true);
+    }
   } catch (e) {
     // b141.103 (audit 3.22): said only in the console — the user believed
     // the project existed on disk. Report it and keep it unsaved.
     reportProjectError("сохранить", e);
     setIsDirty(true);
+    return false;
   }
+}
+
+// While the wizard is open the .pfproj is already valid. Only the explicitly
+// confirmed routing can become project.hqp. Draft writes are serialised.
+interface WizardSession {path:string;initial:SetupDraft;last:SetupDraft;generation:number}
+export const [wizardSession,setWizardSession]=createSignal<WizardSession>();
+export const [wizardStatus,setWizardStatus]=createSignal<"saved"|"saving"|"error">("saved");
+let writeQueue=Promise.resolve();
+let draftTimer:ReturnType<typeof setTimeout>|undefined;
+let writingProject=false;
+export const projectPreparing=()=>writingProject;
+function startWizardSession(path:string,initial:SetupDraft){
+  clearTimeout(draftTimer);
+  setWizardSession({path,initial,last:initial,generation:dirtyGeneration()});
+  setWizardStatus("saved");
+}
+function checkWizard(session:WizardSession){
+  if(session!==wizardSession()||session.path!==currentProjectPath()||session.generation!==dirtyGeneration()
+    ||!validDraft(session.last,appState.bands.map(b=>b.id))){
+    throw Error(L("Проверьте поля мастера и текущий проект.","Check the wizard fields and current project."));
+  }
+}
+export function queueWizardSave(draft:SetupDraft){
+  const session=wizardSession();
+  // Native JSON serialization may reorder keys. Reopening a draft must be read-only.
+  if(!session)return;
+  const previous=session.last;
+  if(previous.routing===draft.routing&&previous.method===draft.method&&previous.guide===draft.guide
+    &&previous.rate===draft.rate&&previous.rateSource===draft.rateSource
+    &&previous.imported===draft.imported&&previous.noteOnly===draft.noteOnly)return;
+  session.last=draft;
+  setWizardStatus("saving");
+  clearTimeout(draftTimer);
+  draftTimer=setTimeout(()=>void flushWizard(),300);
+}
+export async function flushWizard(){
+  clearTimeout(draftTimer);
+  const session=wizardSession();
+  if(!session)return true;
+  if(wizardStatus()==="saved")return true;
+  writeQueue=writeQueue.then(async()=>{
+    if(session!==wizardSession())return;
+    const draft=session.last;
+    try{
+      checkWizard(session);
+      await invoke("save_project",{path:session.path,project:{...buildProjectData(),setup_draft:draft}});
+      if(session===wizardSession()&&session.last===draft)setWizardStatus("saved");
+    }catch(e){
+      if(session===wizardSession()){
+        setWizardStatus("error");reportProjectError("сохранить",e);
+      }
+    }
+  });
+  await writeQueue;
+  return session===wizardSession()&&wizardStatus()==="saved";
+}
+export async function finishWizard(result?:ProjectPromptResult){
+  const session=wizardSession();
+  if(!session||writingProject)return;
+  writingProject=true;
+  try{
+    if(!await flushWizard())return;
+    checkWizard(session);
+    if(!result){
+      setWizardSession(undefined);
+      resolvePrompt(null);
+      batch(()=>{setProjectName(null);setProjectDir(null);setCurrentProjectPath(null)});
+      return;
+    }
+    const project=buildProjectData();
+    project.export_sample_rate=result.sampleRate??48000;
+    project.bands.forEach((b,i)=>{b.name=result.labels![i]});
+    if(result.hqp){
+      project.hqp=result.hqp;
+      project.version=7;
+    }
+    if(result.outputsNote){
+      // Never discard the saved draft when the passive map could not be written.
+      const existing=await invoke<import("./hqp-import").OutputPlan|null>("load_output_plan",{projectPath:session.path});
+      if(!existing)await invoke("save_output_plan",{projectPath:session.path,plan:result.outputsNote});
+      else if(JSON.stringify(existing)!==JSON.stringify(result.outputsNote))
+        throw Error(L("В plan/outputs.json есть другая карта. Сохраните её отдельно для продолжения.","A different plan/outputs.json exists. Move it aside before continuing."));
+    }
+    await invoke("save_project",{path:session.path,project});
+    setWizardSession(undefined);
+    await restoreState(project,projectDir());
+    clearSeries();clearHistory();
+    resolvePrompt(null);
+    setPlayback(result.direct?"direct":"hqp");
+    if(result.guide)startSetup(2);
+    if(result.hqp)openMatrixWizard(true);
+  }catch(e){reportProjectError("сохранить",e)}
+  finally{writingProject=false}
 }
 
 /** 2026-09-05 audit: Rust load/save errors (corrupt JSON, newer version,
@@ -881,7 +1039,7 @@ export async function saveProject(): Promise<void> {
   }
 }
 
-async function saveProjectInner(): Promise<void> {
+export async function saveProjectInner(): Promise<void> {
   const existing = currentProjectPath();
   if (existing) {
     // Migrate v1 → v2: create project folder structure if missing
@@ -905,7 +1063,7 @@ export async function saveProjectAs(): Promise<void> {
   }
 }
 
-async function saveProjectAsInner(): Promise<void> {
+export async function saveProjectAsInner(): Promise<void> {
   // 1. Ask for new project name
   const newName = await showSaveAsPrompt();
   if (!newName) return; // cancelled
@@ -919,21 +1077,21 @@ async function saveProjectAsInner(): Promise<void> {
   if (!parentDir) return; // cancelled
   const parentPath = Array.isArray(parentDir) ? parentDir[0] : parentDir;
 
-  // 3. Create project folder: parentPath/newName/ + inbox/ + target/ + export/
+  // 3. Create a new project with the standard data folders.
   const newDir = await createFreshProjectFolder(parentPath, newName);
   if (!newDir) return;
 
   // 4. Copy files from old project folder (if exists)
   const oldDir = projectDir();
   if (oldDir && oldDir !== newDir) {
-    for (const sub of ["inbox", "target", "export"]) {
+    for (const {dir:sub} of folders) {
       try {
         await invoke<number>("copy_dir_contents", {
           sourceDir: `${oldDir}/${sub}`,
           destDir: `${newDir}/${sub}`,
         });
       } catch (e) {
-        console.warn(`[SaveAs] Failed to copy ${sub}/:`, e);
+        throw new Error(L("Не удалось перенести папку ","Could not copy folder ")+sub+"/ · "+String(e));
       }
     }
   } else if (!oldDir) {
@@ -1025,9 +1183,16 @@ async function doLoad(path: string): Promise<void> {
 
   await restoreState(project, project.version >= 2 ? info.dir : null);
   setCurrentProjectPath(path);
-  clearHistory();
+  clearSeries();clearHistory();
   // Add to recent projects
   await invoke("add_recent_project", { path }).catch(() => {});
+  if(currentProjectPath()===path&&project.setup_draft&&!project.hqp&&project.version===2
+    &&project.bands.every(b=>!b.measurement&&!b.measurement_file)
+    &&validDraft(project.setup_draft,appState.bands.map(b=>b.id))){
+    setPromptMode("new");
+    startWizardSession(path,project.setup_draft);
+    setPromptVisible(true);
+  }
 }
 
 // ---------------------------------------------------------------------------

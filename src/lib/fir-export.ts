@@ -131,7 +131,7 @@ export function hostSettingsNote(
   const total = alignmentDelayS + shortfallS;
   const parts: string[] = [];
   if (Math.abs(total) >= 1e-7) {
-    const ms = (v: number) => (v * 1000).toFixed(2);
+    const ms = (v: number) => (v * 1000).toFixed(3);
     const why = shortfallS >= 1e-7
       ? L(` (выравнивание ${ms(alignmentDelayS)} + нехватка ведущих нулей в WAV ${ms(shortfallS)} — ` +
         `хвост фильтра не уместился в половину файла)`,
@@ -224,6 +224,7 @@ export interface ConvolverBandRow {
   driverLabel: string;
   bandColor: string;
   fileName: string;
+  verified_sha256?:string;
   savedPath: string | null;
   route: "iir" | "cepstral";
   routeLabel: string;
@@ -281,13 +282,13 @@ interface BatchSnapshot {
   active: {
     band: BandState;
     req: ReturnType<typeof firExportRequest>;
-    isStale: boolean;
+    isStale: string | boolean;
   }[];
 }
 
 function snapshotConvolverBatch(
   bands: BandState[],
-  opts?: { staleOf?: (b: BandState) => boolean },
+  opts?: { staleOf?: (b: BandState) => boolean | string },
 ): BatchSnapshot {
   const sampleRate = exportSampleRate();
   const taps = exportTaps();
@@ -304,6 +305,7 @@ function snapshotConvolverBatch(
       ...b,
       target: JSON.parse(JSON.stringify(b.target)),
       peqBands: JSON.parse(JSON.stringify(b.peqBands ?? [])),
+      phaseTrims:b.phaseTrims?.map(t=>({...t})),
       settings: b.settings ? JSON.parse(JSON.stringify(b.settings)) : b.settings,
     };
     active.push({
@@ -384,12 +386,12 @@ async function runSnapshotBatch(
 
     const warnings: string[] = [];
     if (isStale) {
-      warnings.push(L("PEQ устарел после правки цели", "PEQ is stale since target edit"));
+      warnings.push(typeof isStale === "string" ? isStale : L("Проверить PEQ", "Review PEQ"));
     }
-    if (shortfallS * 1000 >= 0.01) {
+    if (shortfallS * 1000 >= 0.0005) {
       warnings.push(L(
-        `Хвост не уместился в N/2 (+${(shortfallS * 1000).toFixed(2)} мс уже добавлено к задержке)`,
-        `Tail exceeded N/2 (+${(shortfallS * 1000).toFixed(2)} ms included in delay)`,
+        `Хвост не уместился в N/2 (+${(shortfallS * 1000).toFixed(3)} мс уже добавлено к задержке)`,
+        `Tail exceeded N/2 (+${(shortfallS * 1000).toFixed(3)} ms included in delay)`,
       ));
     }
     const boostWarn = boostLimitNote(fir.route, fir.peakBoostDb, e.req.fir!.maxBoostDb, driverName(band));
@@ -405,7 +407,7 @@ async function runSnapshotBatch(
       savedPath: null,
       route: fir.route,
       routeLabel: fir.route === "iir" ? "IIR" : windowName,
-      phaseLabel,
+      phaseLabel: phaseLabel + (band.phaseTrims?.length ? " + φ FIR" : ""),
       hostLevelDb,
       fileNormDb: fir.normDb - hostLevelDb,
       alignmentDelayMs: alignS * 1000,
@@ -431,9 +433,19 @@ async function runSnapshotBatch(
   };
 }
 
+/** The offline matrix package must consume the same samples, polarity,
+ * host gain and delay as the ordinary batch export. */
+export async function matrixFir(bands:BandState[],staleOf:(b:BandState)=>boolean|string){
+  const snap=snapshotConvolverBatch(bands,{staleOf});
+  if(snap.active.length!==bands.length)throw Error(L("Для SUM и прослушивания включите цели всех полос.","Enable all band targets for SUM and playback."));
+  const {items,summary}=await runSnapshotBatch(snap);
+  return {summary,playback:items.map(({row,impulse})=>({id:row.bandId,level:row.hostLevelDb,
+    delay_ms:row.convolverDelayMs,impulse:wavImpulse(impulse,row.invertedInWav)}))};
+}
+
 export async function computeConvolverSummary(
   bands: BandState[],
-  opts?: { staleOf?: (b: BandState) => boolean },
+  opts?: { staleOf?: (b: BandState) => boolean | string },
 ): Promise<ConvolverSummary> {
   const snap = snapshotConvolverBatch(bands, opts);
   const { summary } = await runSnapshotBatch(snap);
@@ -444,7 +456,7 @@ export async function computeConvolverSummary(
  *  Returns `{ dir, summary }` on success, or `null` when the folder picker was cancelled. */
 export async function exportAllBandsWav(
   bands: BandState[],
-  opts?: { targetDir?: string; staleOf?: (b: BandState) => boolean },
+  opts?: { beforeWrite?:()=>Promise<void>;targetDir?: string; staleOf?: (b: BandState) => boolean | string },
 ): Promise<{ dir: string; summary: ConvolverSummary } | null> {
   // Snapshot synchronously before opening the native folder dialog
   const snap = snapshotConvolverBatch(bands, { staleOf: opts?.staleOf });
@@ -461,7 +473,7 @@ export async function exportAllBandsWav(
       directory: true,
       multiple: false,
       defaultPath: defDir,
-      title: L("Выберите папку для экспорта всех WAV", "Choose folder for batch WAV export"),
+      title: L("Выберите папку для экспорта WAV", "Choose WAV export folder"),
     });
     if (!picked) return null;
     chosenDir = Array.isArray(picked) ? (picked[0] ?? null) : picked;
@@ -481,6 +493,7 @@ export async function exportAllBandsWav(
     }
   }
   if (existing.length > 0) {
+    if(opts?.beforeWrite)throw Error("Export directory changed");
     const ok = await ask(
       L(
         `В папке уже есть файлы (${existing.length}):\n${existing.join("\n")}\nПерезаписать их?`,
@@ -493,11 +506,14 @@ export async function exportAllBandsWav(
 
   for (const it of items) {
     const fullPath = `${cleanDir}/${it.row.fileName}`;
-    await invoke("export_fir_wav", {
+    await opts?.beforeWrite?.();
+    const digest=await invoke<string>("export_fir_wav", {
       impulse: wavImpulse(it.impulse, it.row.invertedInWav),
       sampleRate: summary.sampleRate,
       path: fullPath,
     });
+    if(opts?.beforeWrite&&!/^[0-9a-f]{64}$/.test(digest))throw Error("Missing WAV verification");
+    if(digest)it.row.verified_sha256=digest;
     it.row.savedPath = fullPath;
   }
 
@@ -551,9 +567,9 @@ export function formatConvolverSummaryMarkdown(
 
   for (const r of summary.rows) {
     const pol = r.invertedInWav ? "INV (in WAV)" : "NOR";
-    const delayStr = r.shortfallDelayMs >= 0.01
-      ? `${r.convolverDelayMs.toFixed(2)} (${r.alignmentDelayMs.toFixed(2)} + ${r.shortfallDelayMs.toFixed(2)})`
-      : r.convolverDelayMs.toFixed(2);
+    const delayStr = r.shortfallDelayMs >= 0.0005
+      ? `${r.convolverDelayMs.toFixed(3)} (${r.alignmentDelayMs.toFixed(3)} + ${r.shortfallDelayMs.toFixed(3)})`
+      : r.convolverDelayMs.toFixed(3);
     const notes = r.warnings.length > 0 ? escCell(r.warnings.join("; ")) : "OK";
     lines.push(
       `| ${escCell(r.bandName)} | \`${escCell(r.fileName)}\` | ${fmtSigned(r.hostLevelDb, 1)} | ${delayStr} | ${pol} | ${escCell(r.routeLabel)} (${escCell(r.phaseLabel)}) | ${fmtFloor(r.floorDb)} | ${r.maxMagErrDb.toFixed(2)} | ${notes} |`,

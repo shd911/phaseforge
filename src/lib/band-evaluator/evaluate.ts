@@ -13,6 +13,7 @@
  * locked down by golden_sum + filter-clone + routing-decision baselines.
  */
 import { invoke } from "@tauri-apps/api/core";
+import { trimDegrees } from "../phase-fit";
 import { untrack } from "solid-js";
 import type { FilterConfig, Measurement, PeqBand, TargetResponse } from "../types";
 import type { BandState } from "../../stores/bands";
@@ -237,6 +238,7 @@ export async function composeCorrected(
   const phase = band.targetEnabled
     ? await reconstructTargetPhase(freq, base, band.target, sampleRate)
     : base;
+  if (band.targetEnabled && band.phaseTrims?.length) phase.forEach((v,i)=>phase[i]=v+trimDegrees(band.phaseTrims!,freq[i]));
   return { mag, phase };
 }
 
@@ -324,6 +326,7 @@ export function snapshotBandRequest(req: BandEvalRequest): BandEvalRequest {
     peqBands: JSON.parse(JSON.stringify(b.peqBands ?? [])),
     settings: b.settings ? JSON.parse(JSON.stringify(b.settings)) : b.settings,
     measurement: b.measurement,
+    phaseTrims: b.phaseTrims?.map(t=>({...t})),
   };
   // b141.42: `freq` is copied too. The Σ IR/Step view passed a band's
   // measurement grid straight from the store — a SolidJS proxy array. It ends
@@ -458,7 +461,7 @@ async function evaluateBandFullImpl(req: BandEvalRequest): Promise<BandEvalResul
   let combinedTargetPhase: number[] | null = null;
   if (targetMag && targetPhase) {
     combinedTargetMag = targetMag.map((m, i) => m + peqMag[i]);
-    combinedTargetPhase = targetPhase.map((p, i) => p + peqPhase[i]);
+    combinedTargetPhase = targetPhase.map((p, i) => p + peqPhase[i] + trimDegrees(band.phaseTrims ?? [],freq[i]));
   }
 
   // 5b. b139.4c: cross-section (HP/LP filters as a standalone curve)
@@ -523,12 +526,13 @@ async function evaluateBandFullImpl(req: BandEvalRequest): Promise<BandEvalResul
         narrowband_limit: cfg.narrowbandLimit, nb_smoothing_oct: cfg.nbSmoothingOct,
         nb_max_excess_db: cfg.nbMaxExcessDb,
       },
+      ...(band.phaseTrims?.length ? {phaseTrims:band.phaseTrims} : {}),
       omitImpulse: cfg.omitImpulse ?? false,
     });
     // b140.6: realized_mag/phase come back on the FIR grid (5 Hz – Nyquist);
     // resample onto `freq` so every consumer gets FIR on the same grid as Model.
     const realizedMagOnFreq = resampleOnLogGrid(result.freq, result.realized_mag, freq);
-    const realizedPhaseOnFreq = resampleOnLogGrid(result.freq, result.realized_phase, freq);
+    const realizedPhaseOnFreq = interpPhaseOnGrid(result.freq, result.realized_phase, freq, {logSpace:true, outside:"clamp"}) as number[];
     fir = {
       impulse: result.impulse,
       realizedMag: realizedMagOnFreq,

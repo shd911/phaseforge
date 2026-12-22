@@ -1,5 +1,5 @@
 {
- "version": 1,
+ "version": 3,
  "delay_positive_is_late": true,
  "app_name": "PhaseForge",
  "project_name": null,
@@ -190,6 +190,18 @@
       "q": 0.71
      }
     },
+    "fit": {
+     "measurement_name": "m",
+     "hybrid": false,
+     "smooth": true,
+     "range": null,
+     "floor": 60,
+     "boost_floor": 30,
+     "max_filters": 20,
+     "tolerance": 1,
+     "regularization": 0,
+     "taps": 65536
+    },
     "reference_level_db": 0,
     "measurement_key": "4:2d8e3dc8"
    }
@@ -286,6 +298,14 @@
    "peq_bands": [],
    "color": "#22C55E",
    "alignment_delay": 0,
+   "phase_trims": [
+    {
+     "edge": "[\"band2\",\"band3\"]",
+     "hz": 200,
+     "offset": -4.1,
+     "slope": 2.1
+    }
+   ],
    "peq_optimized_target": null
   },
   {

@@ -9,9 +9,11 @@ import {
   projectDir,
 } from "../lib/project-io";
 import { openVersionsDialog } from "./VersionsDialog";
-import { openConvolverSummary } from "./ConvolverSummaryDialog";
 import { showToast } from "../lib/toast";
-import { L } from "../lib/i18n";
+import { L, lang, setLang } from "../lib/i18n";
+import { exportHybridPhase, setExportHybridPhase, appState } from "../stores/bands";
+import { computing } from "../stores/peq-optimize";
+import { openRoom, openMatrixWizard,startSetup, setupStep, openFit, openGeometry, openRew } from "../stores/studio";
 
 export default function FileMenu() {
   const [isOpen, setIsOpen] = createSignal(false);
@@ -116,7 +118,7 @@ export default function FileMenu() {
         class={`tb-btn file-menu-trigger ${isOpen() ? "active" : ""}`}
         onClick={toggleMenu}
       >
-        {L("Файл", "File")}
+        {L("Проект", "Project")}
       </button>
 
       <Show when={isOpen()}>
@@ -210,6 +212,31 @@ export default function FileMenu() {
 
           <div class="file-menu-sep" />
 
+          <button class="file-menu-item" disabled={computing()||!appState.bands.length}
+            onClick={()=>{closeMenu();startSetup(setupStep())}}>
+            {L("Пошаговая настройка…","Guided setup…")}</button>
+          <button class="file-menu-item" disabled={computing()||!appState.bands.length}
+            onClick={()=>{closeMenu();openGeometry(true)}}>
+            {L("Геометрия АС…","Speaker geometry…")}</button>
+          <button class="file-menu-item" disabled={computing()||!appState.bands.length}
+            onClick={()=>{closeMenu();openRoom(true)}}>
+            {L("Комната и замеры · FDTD…","Room and measurements · FDTD…")}</button>
+          <button class="file-menu-item" disabled={computing()||!appState.bands.length}
+            onClick={()=>{closeMenu();openMatrixWizard(true)}}>
+            {L("HQPlayer · каналы и защита…","HQPlayer · routing and protection…")}</button>
+          <button class="file-menu-item" disabled={computing()||!appState.bands.length}
+            onClick={()=>{closeMenu();openRew(appState.bands.find(b=>b.id===appState.activeBandId)?.id??appState.bands[0].id)}}>
+            {L("Замеры из REW…","REW measurements…")}</button>
+          <button class="file-menu-item" disabled={computing()||!appState.bands.some(b=>b.measurement)}
+            onClick={()=>{closeMenu();openFit({})}}>{L("Подобрать PEQ для всех полос…","Fit PEQ for all bands…")}</button>
+          <button class="file-menu-item" disabled={computing()||appState.bands.length<2}
+            onClick={()=>{closeMenu();openFit({joint:true})}}>{L("Подобрать PEQ и фазу для всех полос…","Fit PEQ and phase for all bands…")}</button>
+          <button class="file-menu-item" disabled={computing()} onClick={()=>{
+            closeMenu();setExportHybridPhase(!exportHybridPhase());
+            showToast(L("Режим подбора изменён. Существующие PEQ сохранены.","Fit mode changed. Existing PEQ kept."),"info");
+          }}>{exportHybridPhase()?L("Обычный режим · оставить PEQ","Standard mode · keep PEQ"):L("Гибридный режим · оставить PEQ","Hybrid mode · keep PEQ")}</button>
+          <button class="file-menu-item" onClick={()=>{closeMenu();setLang(lang()==="ru"?"en":"ru")}}>{lang()==="ru"?"Язык · English":"Language · Русский"}</button>
+          <div class="file-menu-sep" />
           <button
             class="file-menu-item"
             onClick={() => { closeMenu(); openVersionsDialog(); }}
@@ -220,14 +247,6 @@ export default function FileMenu() {
           >
             <span class="file-menu-label">{L("Версии…", "Versions…")}</span>
             <span class="file-menu-shortcut">{"\u21E7\u2318"}V</span>
-          </button>
-
-          <button
-            class="file-menu-item"
-            onClick={() => { closeMenu(); openConvolverSummary(); }}
-            title={L("Сводка для конвольвера и экспорт WAV всех полос", "Convolver summary and batch WAV export")}
-          >
-            <span class="file-menu-label">{L("Экспорт всех WAV / Сводка…", "Export all WAVs / Summary…")}</span>
           </button>
 
           <div class="file-menu-sep" />

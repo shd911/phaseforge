@@ -46,6 +46,11 @@ fn validate(impulse: &[f64], sample_rate: f64) -> Result<u32, AppError> {
 /// Export an impulse response as a WAV file: RIFF / WAVE / 64-bit IEEE float
 /// (format 3) mono, header + data, written atomically.
 pub fn export_wav_f64(impulse: &[f64], sample_rate: f64, path: &std::path::Path) -> Result<(), AppError> {
+    export_checked(impulse,sample_rate,path).map(|_|())
+}
+
+pub(crate) fn export_checked(impulse:&[f64],sample_rate:f64,path:&std::path::Path)->Result<String,AppError>{
+    use sha2::{Digest,Sha256};
     let sr = validate(impulse, sample_rate)?;
     let num_channels: u16 = 1;
     let byte_rate = sr * BYTES_PER_SAMPLE as u32 * num_channels as u32;
@@ -78,7 +83,20 @@ pub fn export_wav_f64(impulse: &[f64], sample_rate: f64, path: &std::path::Path)
     }
 
     crate::project::write_atomic(path, &buf)?;
-    Ok(())
+    // Check the complete file, including sample order, polarity and header.
+    use std::io::Read;
+    let mut saved=std::fs::File::open(path)?;
+    for expected in buf.chunks(16384){
+        let mut block=[0u8;16384];
+        saved.read_exact(&mut block[..expected.len()])?;
+        if &block[..expected.len()]!=expected {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData,"WAV readback mismatch").into());
+        }
+    }
+    if saved.read(&mut [0])?!=0{
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData,"Extra WAV data").into());
+    }
+    Ok(format!("{:x}",Sha256::digest(&buf)))
 }
 
 #[cfg(test)]
@@ -87,6 +105,20 @@ mod tests {
 
     fn tmp(name: &str) -> std::path::PathBuf {
         std::env::temp_dir().join(format!("pf_wav_{}_{name}.wav", std::process::id()))
+    }
+
+    #[test]
+    fn verified_export_digest_and_samples(){
+        use sha2::{Digest,Sha256};
+        let path=tmp("verified");
+        let mut samples=vec![0.;16384];
+        samples[8192]=-0.625;
+        let sha=export_checked(&samples,176400.,&path).unwrap();
+        let actual=std::fs::read(&path).unwrap();
+        assert_eq!(sha,format!("{:x}",Sha256::digest(&actual)));
+        assert_eq!(&actual[24..28],&176400u32.to_le_bytes());
+        assert_eq!(&actual[44+8192*8..44+8193*8],&(-0.625f64).to_le_bytes());
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

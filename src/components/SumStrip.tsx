@@ -1,3 +1,9 @@
+import { edge,setEdge,matrix,openEq,openPhase } from "../stores/studio";
+import {driver} from "./Junction";
+import {ask} from "@tauri-apps/plugin-dialog";
+import {editStamp,applyEdits,asEdit,edgeKey} from "../lib/phase-preview";
+import {showToast} from "../lib/toast";
+import {plotTab} from "../stores/bands";
 import { For, Show, batch, createEffect, createSignal, onCleanup, onMount } from "solid-js";
 import {
   appState,
@@ -8,9 +14,9 @@ import {
   toggleBandInverted,
 } from "../stores/bands";
 import type { BandState } from "../stores/bands";
-import { peqStale } from "../stores/peq-optimize";
+import { peqChanges, peqStale, peqWarning } from "../stores/peq-optimize";
 import { computeAutoAlign } from "../lib/auto-align";
-import { attachFieldWheel } from "../lib/wheel-step";
+import { attachFieldWheel, throttleTrailing } from "../lib/wheel-step";
 import { clampNum } from "../lib/slope";
 import { L, plural } from "../lib/i18n";
 import { BandFilterBlock, NestedCrossoversToggle } from "./ControlPanel";
@@ -46,6 +52,8 @@ export interface SumStripProps {
   /** Optional indicator of whether a band column currently has visible curves / participates in Σ. */
   bandIncluded?: (bandName: string) => boolean;
   /** Seconds each band's WAV starts early (tail did not fit half the file). */
+  sumMember?: (name:string)=>boolean;
+  toggleMember?: (name:string)=>void;
   convDelays: () => Record<string, number>;
   /** Client X of each linked crossover's point on the plot, by the id of the
    *  band whose low-pass it is; absent when the point is off the plot. */
@@ -73,8 +81,8 @@ const catTitle = (cat: SumCat): string => ({
     "The measurement through the exported FIR file: what the convolver will actually play. Click — show/hide for every band."),
 }[cat]);
 
-/** A number field of the strip: typed or wheeled, written to the store 250 ms
- *  after the last change (one undo entry per pause, as the Σ delay did). */
+/** Submit typed edits immediately. Finish any wheel gesture before the
+ *  next click can switch away from Σ and unmount this field. */
 function NumCell(props: {
   value: () => number;
   digits: number;
@@ -84,13 +92,11 @@ function NumCell(props: {
   label: string;
   commit: (v: number) => void;
 }) {
-  let timer: ReturnType<typeof setTimeout> | null = null;
-  onCleanup(() => { if (timer) clearTimeout(timer); });
   const clamp = (v: number) => clampNum(v, props.min ?? -Infinity, props.max ?? Infinity);
-  const later = (v: number) => {
-    if (timer) clearTimeout(timer);
-    timer = setTimeout(() => { timer = null; props.commit(v); }, 250);
-  };
+  const commit = (v: number) => { if (v !== props.value()) props.commit(v); };
+  const wheel = throttleTrailing(commit, 120);
+  let draft: number | null = null;
+  onCleanup(() => wheel.cancel());
   return (
     <input
       type="number"
@@ -99,18 +105,20 @@ function NumCell(props: {
       aria-label={props.label}
       value={props.value().toFixed(props.digits)}
       onChange={(e) => {
+        wheel.cancel();
+        draft = null;
         const v = parseFloat(e.currentTarget.value);
-        if (Number.isFinite(v)) { const c = clamp(v); e.currentTarget.value = c.toFixed(props.digits); later(c); }
+        if (Number.isFinite(v)) { const c = clamp(v); e.currentTarget.value = c.toFixed(props.digits); commit(c); }
         else e.currentTarget.value = props.value().toFixed(props.digits);
       }}
+      onBlur={() => { draft = null; wheel.flush(); }}
       ref={(el) => {
-        let draft: number | null = null;
         attachFieldWheel(el, {
           onSteps: (steps, coarse) => {
             const k = Math.pow(10, props.digits);
             draft = clamp(Math.round(((draft ?? props.value()) + steps * props.step * (coarse ? 10 : 1)) * k) / k);
             el.value = draft.toFixed(props.digits);
-            later(draft);
+            wheel(draft);
           },
           onEnd: () => { draft = null; },
         });
@@ -163,8 +171,12 @@ export default function SumStrip(props: SumStripProps) {
     setAutoAligning(true);
     try {
       // Store bands go straight in (the evaluator snapshots; a clone would miss its cache).
+      const key=editStamp();
       const result = await computeAutoAlign(withPhase as BandState[], exportSampleRate());
-      batch(() => { for (const [id, delay] of Object.entries(result.delays)) setAlignmentDelay(id, delay); });
+      const edits=withPhase.map(b=>({...asEdit(b),delay:result.delays[b.id]}));
+      const list=edits.map((e,i)=>withPhase[i].name+" · "+(1000*withPhase[i].alignmentDelay).toFixed(3)+" → "+(1000*e.delay).toFixed(3)+" ms").join("\n");
+      if(await ask(list,{title:L("Применить задержки полос?","Apply band delays?")})&&!applyEdits(edits,key))showToast(L("Проект изменён","Project changed"),"warn");
+    } catch(e){showToast(String(e),"warn");
     } finally {
       setAutoAligning(false);
     }
@@ -216,19 +228,58 @@ export default function SumStrip(props: SumStripProps) {
   const peqText = (b: BandState) => {
     const n = b.peqBands?.length ?? 0;
     if (n === 0) return b.target.high_pass || b.target.low_pass ? L("нет", "none") : "—";
-    return `${n}${peqStale(b) ? " ⚠" : ""}`;
+    return `${b.peqBands.filter(p=>p.enabled).length}/${n}${peqStale(b) ? " ⚠" : ""}`;
   };
   const peqTitle = (b: BandState) => {
     const n = b.peqBands?.length ?? 0;
     if (n === 0) return L("PEQ не оптимизирован. Клик — открыть полосу.", "PEQ not optimized. Click — open the band.");
     const what = `${n} ${plural(n, ["фильтр", "фильтра", "фильтров"], ["filter", "filters"])}`;
     return peqStale(b)
-      ? L(`${what}, устарел: цель изменена после оптимизации. Клик — открыть полосу.`, `${what}, stale: the target changed since optimization. Click — open the band.`)
+      ? what+"\n"+peqWarning(b)
       : L(`${what}. Клик — открыть полосу.`, `${what}. Click — open the band.`);
   };
 
   return (
-    <div class="sum-strip">
+    <div class="sum-strip" classList={{"studio-compact":!matrix()}}>
+      <Show when={plotTab()==="ir"||plotTab()==="gd"}>
+        <div class="studio-members">{L("Включать в сумму","Include in sum")}
+          <For each={bands()}>{b=><label><input type="checkbox" checked={props.sumMember?.(b.name)??true} onChange={()=>props.toggleMember?.(b.name)}/>{driver(b)}</label>}</For>
+        </div>
+      </Show>
+      <Show when={!matrix()}>
+        <div class="studio-strip">
+          <div class="studio-quick">
+            <button class="tb-btn" disabled={!alignReady()||autoAligning()} onClick={autoAlign}>{autoAligning()?"…":L("Задержки…","Delays…")}</button>
+
+          </div>
+          <For each={bands()}>{(b,i)=>{
+            const next=()=>bands()[i()+1],lp=()=>b.target.low_pass,hp=()=>next()?.target.high_pass;
+            return <>
+              <div class="studio-channel">
+                <div class="studio-chan-head">
+                  <button class="ss-band-name" title={b.name} onClick={()=>setActiveBand(b.id)}><span class="ss-dot" style={{background:b.color}}/><span class="ss-band-text">{driver(b)}</span></button>
+                  <button class="ss-peq" data-severity={peqChanges(b)[0]?.level} classList={{"ss-peq-stale":peqStale(b)}} title={peqTitle(b)} onClick={()=>openEq(b.id)}>PEQ {peqText(b)} ›</button>
+                </div>
+                <div class="studio-inputs">
+                  <label><NumCell value={()=>b.target.reference_level_db??0} digits={1} step={.5} min={-20} max={20} label={b.name+" dB"} commit={v=>setBandReferenceLevel(b.id,v)}/>dB</label>
+                  <button class="fb-toggle invert-toggle" classList={{on:b.inverted}} aria-pressed={b.inverted} onClick={()=>toggleBandInverted(b.id)}>{b.inverted?"INV":"NOR"}</button>
+                </div>
+                <div class="studio-inputs">
+                  <label title={L("Задержка в хосте","Host delay")}>Δt <NumCell value={()=>b.alignmentDelay*1000} digits={3} step={.001} min={-10000} max={10000} label={b.name+" ms"} commit={v=>setAlignmentDelay(b.id,v/1000)}/>ms</label>
+                  <Show when={props.convDelays()[b.id]>=.0000005}><span class="studio-warning">+{(1000*props.convDelays()[b.id]).toFixed(3)}</span></Show>
+                  <Show when={b.phaseTrims?.length}><span title="FIR">φ</span></Show>
+                </div>
+              </div>
+              <Show when={next()}><button class="studio-cross" classList={{hot:props.hotXo()===b.id}} aria-pressed={edge()===b.id}
+                onClick={()=>{if(plotTab()!=="freq"){openPhase(b.id);return}setEdge(edge()===b.id?null:b.id)}} onMouseEnter={()=>props.onHoverXo(b.id)} onMouseLeave={()=>props.onHoverXo(null)}>
+                <strong>{merged(i())?lp()?.freq_hz:(lp()?.freq_hz??"—")+" / "+(hp()?.freq_hz??"—")} Hz</strong>
+                <span>{merged(i())?lp()?.filter_type+(lp()?.shape!=null?" · M "+lp()?.shape:""):L("ФНЧ / ФВЧ","LP / HP")}</span>
+                <span>{[b,next()].some(v=>v.phaseTrims?.some(t=>t.edge===edgeKey(b,next())))?"φ FIR · ":""}{L("Раздел ›","Crossover ›")}</span>
+              </button></Show>
+            </>;
+          }}</For>
+        </div>
+      </Show>
       <svg class="ss-leads" ref={svgRef} aria-hidden="true">
         <For each={leads()}>
           {(l) => <path d={`M${l.x1} 0 L${l.x1} 3 L${l.x2} 11 L${l.x2} 14`}
@@ -269,7 +320,7 @@ export default function SumStrip(props: SumStripProps) {
               style={{ cursor: autoAligning() ? "progress" : alignReady() ? "pointer" : "not-allowed", opacity: alignReady() ? 1 : 0.4 }}
               onClick={autoAlign}>
               <span class="btn-label-stack">
-                <span classList={{ "btn-label-off": autoAligning() }}>{L("Авто", "Auto")}</span>
+                <span classList={{ "btn-label-off": autoAligning() }}>{L("Δt…", "Δt…")}</span>
                 <span classList={{ "btn-label-off": !autoAligning() }}>…</span>
               </span>
             </button>
@@ -292,7 +343,7 @@ export default function SumStrip(props: SumStripProps) {
                     <span class="ss-dot" style={{ background: band.color }} />
                     <span class="ss-band-text">{band.name}</span>
                   </button>
-                  <button class="ss-eye"
+                  <button hidden={plotTab()==="gd"} class="ss-eye"
                     classList={{ "ss-eye-off": props.bandIncluded ? !props.bandIncluded(band.name) : false }}
                     disabled={!props.visEnabled()}
                     aria-pressed={props.bandIncluded ? props.bandIncluded(band.name) : undefined}
@@ -312,23 +363,23 @@ export default function SumStrip(props: SumStripProps) {
                     onClick={() => toggleBandInverted(band.id)}>{band.inverted ? "INV" : "NOR"}</button>
                 </div>
                 <div class="ss-cell">
-                  <NumCell value={() => (band.alignmentDelay ?? 0) * 1000} digits={2} step={0.01}
+                  <NumCell value={() => (band.alignmentDelay ?? 0) * 1000} digits={3} step={0.001}
                     label={L(`${band.name}: задержка, мс`, `${band.name}: delay, ms`)}
                     commit={(ms) => setAlignmentDelay(band.id, ms / 1000)} />
                   {/* The WAV shortfall keeps its slot, so the cell never changes width */}
                   <span class="delay-conv"
-                    style={{ visibility: (props.convDelays()[band.id] ?? 0) >= 5e-6 ? "visible" : "hidden" }}
+                    style={{ visibility: (props.convDelays()[band.id] ?? 0) >= 5e-7 ? "visible" : "hidden" }}
                     title={L("Добавьте к задержке в конвольвере: хвост фильтра этой полосы не уместился " +
                       "в половину файла, и его WAV начинается раньше остальных на это время. " +
-                      `В конвольвер: ${(((band.alignmentDelay ?? 0) + (props.convDelays()[band.id] ?? 0)) * 1000).toFixed(2)} мс.`,
+                      `В конвольвер: ${(((band.alignmentDelay ?? 0) + (props.convDelays()[band.id] ?? 0)) * 1000).toFixed(3)} мс.`,
                       "Add to the convolver delay: this band's filter tail did not fit " +
                       "in half the file, so its WAV starts this much earlier than the others. " +
-                      `Convolver: ${(((band.alignmentDelay ?? 0) + (props.convDelays()[band.id] ?? 0)) * 1000).toFixed(2)} ms.`)}
-                  >+{((props.convDelays()[band.id] ?? 0) * 1000).toFixed(2)}</span>
+                      `Convolver: ${(((band.alignmentDelay ?? 0) + (props.convDelays()[band.id] ?? 0)) * 1000).toFixed(3)} ms.`)}
+                  >+{((props.convDelays()[band.id] ?? 0) * 1000).toFixed(3)}</span>
                 </div>
                 <div class="ss-cell">
-                  <button class="ss-peq" classList={{ "ss-peq-bad": (band.peqBands?.length ?? 0) === 0 && !!(band.target.high_pass || band.target.low_pass), "ss-peq-stale": peqStale(band) }}
-                    title={peqTitle(band)} onClick={() => setActiveBand(band.id)}>{peqText(band)}</button>
+                  <button class="ss-peq" data-severity={peqChanges(band)[0]?.level} classList={{ "ss-peq-bad": (band.peqBands?.length ?? 0) === 0 && !!(band.target.high_pass || band.target.low_pass), "ss-peq-stale": peqStale(band) }}
+                    title={peqTitle(band)} onClick={() => openEq(band.id)}>{peqText(band)}</button>
                 </div>
               </div>
 

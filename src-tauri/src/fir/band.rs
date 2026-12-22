@@ -470,6 +470,40 @@ mod tests {
     }
 
     #[test]
+    fn studio_gaussian_preview_matches_written_wav() {
+        use crate::fir::studio::{apply, response, Trim};
+        use num_complex::Complex64 as C;
+        let mut hp=gauss(true, false);
+        hp.freq_hz=1700.0;
+        hp.shape=Some(1.4);
+        let mut cfg=settings(176400.0);
+        cfg.taps=131072;
+        let mut r=generate_band_fir(&curve(Some(hp),None),&[],&cfg,false).unwrap();
+        let tr=Trim {edge:"mid-high".into(),hz:1700.,offset:-11.,slope:24.};
+        let delay=r.fir.wav_delay_samples;
+        let freqs=[1300.35,1700.,2043.19,6501.42];
+        let original=response(&r.fir.impulse,delay,cfg.sample_rate,&freqs);
+        apply(&mut r,&[tr]).unwrap();
+        assert_eq!(r.fir.wav_delay_samples,delay);
+        let preview=response(&r.fir.impulse,delay,cfg.sample_rate,&freqs);
+        let path=std::env::temp_dir().join(format!("pf_studio_test_{}.wav",std::process::id()));
+        crate::fir::export_wav_f64(&r.fir.impulse,cfg.sample_rate,&path).unwrap();
+        let bytes=std::fs::read(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(bytes.len(),44+cfg.taps*8);
+        for (i,f) in freqs.iter().enumerate() {
+            let z:C=bytes[44..].chunks_exact(8).enumerate().map(|(j,b)|{
+                let v=f64::from_le_bytes(b.try_into().unwrap());
+                C::from_polar(v,-std::f64::consts::TAU*f*(j as f64-delay as f64)/cfg.sample_rate)
+            }).sum();
+            assert!((preview.0[i]-original.0[i]).abs()<0.001);
+            assert!((20.*z.norm().log10()-preview.0[i]).abs()<0.001);
+            assert!((z.arg().to_degrees()-preview.1[i]).abs()<0.01);
+        }
+        assert!((preview.1[1]-original.1[1]+11.).abs()<0.01);
+    }
+
+    #[test]
     fn config_follows_the_target() {
         let s = settings(48_000.0);
         let c = band_fir_config(&curve(None, None), &s);

@@ -12,7 +12,7 @@ struct RecentData {
 fn config_path() -> Result<std::path::PathBuf, String> {
     let dir = dirs::config_dir()
         .ok_or("Cannot determine config directory")?
-        .join("phaseforge");
+        .join("phaseforge-studio");
     std::fs::create_dir_all(&dir)
         .map_err(|e| format!("Cannot create config dir: {e}"))?;
     Ok(dir.join(CONFIG_FILE))
@@ -58,6 +58,20 @@ pub fn load_recent_projects() -> Result<Vec<String>, String> {
     let data = read_recent(&config_path()?)?;
     info!("load_recent_projects: {} entries", data.paths.len());
     Ok(data.paths)
+}
+
+// Only an explicit local launch with an exact match in Recents can restore a project.
+// Standard launches keep the welcome screen. The webview cannot supply a file path.
+#[tauri::command]
+pub fn startup_recent_project() -> Result<Option<String>, String> {
+    let mut args = std::env::args_os().skip(1);
+    if args.next().as_deref() != Some(std::ffi::OsStr::new("--open-recent")) {
+        return Ok(None);
+    }
+    let Some(path) = args.next().and_then(|s| s.into_string().ok()) else {
+        return Ok(None);
+    };
+    Ok(load_recent_projects()?.into_iter().find(|p| p == &path))
 }
 
 #[tauri::command]
