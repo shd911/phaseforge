@@ -3700,7 +3700,7 @@
               },
               "preset": {
                 "type": "string",
-                "enum": ["flat", "harman", "bk", "x-curve"],
+                "enum": ["flat", "harman", "bk"],
                 "description": "Studio tilt and shelves preset. Cannot combine with manual tilt or shelves."
               },
               "tilt_db_oct": {
@@ -3993,7 +3993,7 @@
   },
   {
     "name": "crossover_edit",
-    "description": "Edit one HP or LP. Linked pairs propagate to adjacent bands. linked refers to this edge. Gaussian uses shape M, Custom uses Q. Set remove to clear a section. complementary=true adopts the linked Custom partner (Q ≤ 0.708) and enables linear phase. Explicit filter_type selects a normal filter unless complementary=true.",
+    "description": "Edit one HP or LP. Linked pairs propagate to adjacent bands. linked refers to this edge. Gaussian uses shape M, Custom uses Q. Set remove to clear a section. complementary=true adopts the linked Custom partner (Q ≤ 0.708) and enables linear phase. Explicit filter_type selects a normal filter unless complementary=true. A new section defaults to Butterworth order 2, minimum phase. Gaussian M defaults to 1, Custom Q to 0.707. A pure link synchronizes LP to HP. Editing a linked section synchronizes both sides. Removal retains link unless linked=false.",
     "inputSchema": {
       "type": "object",
       "properties": {

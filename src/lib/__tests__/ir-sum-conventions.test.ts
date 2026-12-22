@@ -63,7 +63,7 @@ vi.mock("@tauri-apps/api/core", () => ({
     }
     if (cmd === "compute_peq_complex") {
       const n = (args.freq as number[]).length;
-      return [args.freq.map((f:number)=>args.bands?.length && Math.abs(f-1000)<100 ? 3 : 0), new Array(n).fill(0)];
+      return [args.freq.map((f:number)=>args.bands?.length && Math.abs(f-1000)<100 ? 3 : 0), args.freq.map((f:number)=>args.bands?.length && Math.abs(f-1000)<100 ? 5 : 0)];
     }
     if (cmd === "compute_minimum_phase") return (args.freq as number[]).map(() => 0);
     if (cmd === "get_smoothed") return args.magnitude;
@@ -225,8 +225,8 @@ describe("migrateDelayConvention (b141.10)", () => {
 
 it("keeps ideal Σ and target IR independent of PEQ and phase trims", async () => {
   const freq = grid96(20,20000);
-  const make = (trim:boolean) => ["A","B"].map(name=>bandWithMeas(name,freq,80,null,null,trim ? {
-    phaseTrims:[{edge:"A:B",hz:1000,offset:30,slope:0}],
+  const make = (trim:boolean) => ["A","B"].map(name=>bandWithMeas(name,freq,80,name==="B"?lrFilt(1000):null,name==="A"?lrFilt(1000):null,trim ? {
+    phaseTrims:[{edge:"A:B",hz:1000,offset:30,slope:4}],
     peqBands:[{filter_type:"Peaking",freq_hz:1000,gain_db:3,q:1,enabled:true}],
   } : {}));
   const base = await evaluateSum(make(false),{freq,includeIr:true});
@@ -237,6 +237,7 @@ it("keeps ideal Σ and target IR independent of PEQ and phase trims", async () =
   expect(changed.sumTargetMag).toEqual(base.sumTargetMag);
   expect(impulseCalls[1]).toEqual(idealIr);
   const i=binNear(freq,1000);
-  expect(changed.sumCorrectedPhase![i]-base.sumCorrectedPhase![i]).toBeCloseTo(30,1);
+  const delta=changed.sumCorrectedPhase![i]-base.sumCorrectedPhase![i];
+  expect((delta+540)%360-180).toBeCloseTo(35,0);
   expect(changed.sumCorrectedMag![i]-base.sumCorrectedMag![i]).toBeGreaterThan(2);
 });

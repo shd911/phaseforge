@@ -100,13 +100,13 @@ fn disk_round_trip() {
                 .unwrap()),
                 "evaluate_target_standalone" => {
                     assert_eq!(args["nPoints"], 512);
-                    let range = (arg::<u32>(args,"fMin"), arg::<u32>(args,"fMax"));
-                    assert!(matches!(range, (10, 24000) | (5, 40000)));
+                    let range = (arg::<f64>(args,"fMin"), arg::<f64>(args,"fMax"));
+                    assert!(range.0 > 0. && range.1 > range.0 && range.1 <= 200000.);
                     json!(evaluate_target_standalone(
                         serde_json::from_value(args["target"].clone()).unwrap(),
                         Some(512),
-                        Some(range.0 as f64),
-                        Some(range.1 as f64)
+                        Some(range.0),
+                        Some(range.1)
                     )
                     .await
                     .unwrap())

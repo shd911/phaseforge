@@ -248,35 +248,92 @@ pub fn save_output_plan(project_path: String, plan: OutputPlan) -> Result<(), St
     publish_plan(&path, |file| file.write_all(&bytes))
 }
 
-#[cfg(target_os = "macos")]
-fn install_plan(tmp: &Path, path: &Path) -> std::io::Result<()> {
-    use std::{ffi::CString, os::unix::ffi::OsStrExt};
-    let from = CString::new(tmp.as_os_str().as_bytes())?;
-    let to = CString::new(path.as_os_str().as_bytes())?;
-    // SAFETY: both NUL-terminated strings stay alive for this synchronous call.
-    if unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_EXCL) } == 0 {
-        Ok(())
-    } else {
-        Err(std::io::Error::last_os_error())
+// true means rename consumed our temporary name. A successful hard link
+// leaves it behind and must be followed by identity-checked cleanup.
+fn install_plan(tmp: &Path, path: &Path) -> std::io::Result<bool> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::{ffi::CString, os::unix::ffi::OsStrExt};
+        let from = CString::new(tmp.as_os_str().as_bytes())?;
+        let to = CString::new(path.as_os_str().as_bytes())?;
+        // SAFETY: both NUL-terminated strings stay alive for this synchronous call.
+        if unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_EXCL) } == 0 {
+            return Ok(true);
+        }
+        let err = std::io::Error::last_os_error();
+        if !matches!(err.raw_os_error(), Some(libc::ENOTSUP | libc::ENOSYS | libc::EOPNOTSUPP)) {
+            return Err(err);
+        }
     }
+    fs::hard_link(tmp, path).map(|_| false)
 }
 
-#[cfg(not(target_os = "macos"))]
-fn install_plan(tmp: &Path, path: &Path) -> std::io::Result<()> {
-    fs::hard_link(tmp, path)
+fn cleanup_plan(tmp: &Path, file: &fs::File) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let owned = file.metadata()?;
+        let current = fs::symlink_metadata(tmp)?;
+        if (current.dev(), current.ino()) != (owned.dev(), owned.ino()) {
+            return Err(std::io::Error::other("temporary name changed"));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = file;
+    fs::remove_file(tmp)
 }
 
 // Publish only complete files. A concurrent creator (including a symlink) wins.
 fn publish_plan(path: &Path, write: impl FnOnce(&mut fs::File) -> std::io::Result<()>) -> Result<(), String> {
-    let tmp = path.with_file_name(format!(".outputs-{}-{}.tmp", std::process::id(),
-        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos()));
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Ok(_) => return Err("plan/outputs.json already exists".into()),
+        Err(e) => return Err(e.to_string()),
+    }
+    let id = NEXT.fetch_add(1, Ordering::Relaxed);
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
+    let tmp = path.with_file_name(format!(".outputs-{}-{stamp}-{id}.tmp", std::process::id()));
     let mut file = fs::OpenOptions::new().create_new(true).write(true)
         .open(&tmp).map_err(|e| e.to_string())?;
-    let result = write(&mut file).and_then(|_| file.sync_all());
-    drop(file);
-    let result = result.and_then(|_| install_plan(&tmp, path));
-    if result.is_err() || !cfg!(target_os = "macos") { let _ = fs::remove_file(tmp); }
-    result.map_err(|e| e.to_string())
+    let result = write(&mut file).and_then(|_| file.sync_all()).and_then(|_| install_plan(&tmp, path));
+    if !matches!(result, Ok(true)) {
+        if let Err(e) = cleanup_plan(&tmp, &file) {
+            return Err(format!("outputs.json published={}. Temporary file cleanup failed: {e}", result.is_ok()));
+        }
+    }
+    result.map_err(|e| format!("Cannot publish outputs.json without replacement: {e}"))?;
+    #[cfg(unix)]
+    if let Some(dir) = path.parent() {
+        if let Err(e) = fs::File::open(dir).and_then(|d| d.sync_all()) {
+            tracing::warn!("outputs.json published, directory sync unavailable: {e}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn plan_publish_two_writers_have_one_winner() {
+    use std::io::Write;
+    let dir = std::env::temp_dir().join(format!("ff-race-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let path = dir.join("outputs.json");
+    let gate = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        let run = |byte: u8| publish_plan(&path, |f| {
+            f.write_all(&[byte; 128])?;
+            gate.wait();
+            Ok(())
+        });
+        let first = scope.spawn(move || run(1));
+        let second = run(2);
+        let won = first.join().unwrap().is_ok();
+        assert_ne!(won, second.is_ok());
+        assert_eq!(fs::read(&path).unwrap(), vec![if won {1} else {2}; 128]);
+    });
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]

@@ -192,6 +192,8 @@ it("uses registry, confirmed source XML and stored sweep to build an offline pac
     }
     if(cmd==="project_files"){
       const info={relative:"plan/source.xml",sha256,file_id,bytes:xml.length};
+      expect(args).toBeDefined();
+      if(args.fileId) expect(args.fileId).toBe(file_id);
       return args.fileId?info:{files:[info],unavailable:[]};
     }
     if(cmd==="project_text")return xml;

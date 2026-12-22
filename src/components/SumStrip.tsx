@@ -64,7 +64,7 @@ export interface SumStripProps {
 }
 
 const catLabel = (cat: SumCat): string => ({
-  target: L("Цель", "Target"),
+  target: L("Идеальная цель", "Ideal target"),
   measurement: L("Замер", "Measured"),
   corrected: L("Коррекция", "Corrected"),
   corrfir: L("Через FIR", "Through FIR"),

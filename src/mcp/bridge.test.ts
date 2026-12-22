@@ -137,9 +137,40 @@ describe("Studio MCP", () => {
   });
 
   it("matches the UI preset and rejects conflicting manual shelves",async()=>{
-    await write("bands_edit",{edits:[{band_id:a,preset:"harman"}]});
-    expect(B.presetOfTarget(B.appState.bands[0].target)).toBe("harman");
-    await expect(write("bands_edit",{edits:[{band_id:a,preset:"flat",low_shelf:null}]})).rejects.toThrow(/preset/);
+    for (const preset of ["harman","bk","flat"]) {
+      await write("bands_edit",{edits:[{band_id:a,preset}]});
+      expect(B.presetOfTarget(B.appState.bands[0].target)).toBe(preset);
+    }
+    const before=revision();
+    await expect(write("bands_edit",{edits:[{band_id:a,preset:"x-curve"}]})).rejects.toThrow();
+    for(const conflict of [{low_shelf:null},{high_shelf:null},{tilt_db_oct:-1}]) {
+      await expect(write("bands_edit",{edits:[{band_id:a,preset:"flat",...conflict}]})).rejects.toThrow(/preset/);
+      await expect(write("bands_edit",{edits:[{band_id:a,preset:"flat"},{band_id:a,...conflict}]})).rejects.toThrow(/Duplicate/);
+    }
+    expect(revision()).toBe(before);
+  });
+
+  it("links from LP like the UI and synchronizes Q and phase when editing either side",async()=>{
+    const lp=(params:object)=>write("crossover_edit",{band_id:a,side:"lp",...params});
+    const hp=(params:object)=>write("crossover_edit",{band_id:b,side:"hp",...params});
+    await lp({linked:false,filter_type:"Custom",q:.5,freq_hz:1000,linear_phase:false,order:4});
+    await hp({linked:false,filter_type:"Bessel",freq_hz:2000});
+    await hp({linked:true});
+    const pair=async()=>{
+      const p=(await call("project_get")).bands;
+      return [p[0].target.low_pass,p[1].target.high_pass];
+    };
+    for(const side of await pair())expect(side).toMatchObject({filter_type:"Custom",freq_hz:1000,q:.5,order:4,linear_phase:false});
+    await hp({complementary:true});
+    await hp({q:.6});
+    const both=await pair();
+    for (const side of both) expect(side).toMatchObject({q:.6,linear_phase:true});
+    expect(both.map(f=>!!f.complementary)).toEqual([false,true]);
+    await lp({complementary:true});
+    expect((await pair()).map(f=>!!f.complementary)).toEqual([true,false]);
+    await hp({remove:true});
+    expect((await call("project_get")).bands[0].linked_to_next).toBe(true);
+    expect((await pair())[0].complementary).toBe(false);
   });
 
   it("keeps one 1 − H only on a matching linked linear Custom pair",async()=>{

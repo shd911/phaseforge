@@ -88,10 +88,32 @@ it.skipIf(!(globalThis as any).process.env.PF_TEST_DISK)("persists a native proj
     expect(disk.digests).toHaveLength(3);
     const [low,mid,high]=disk.spectra[2];
     console.log("Butterworth 4 WAV relative dB",low-high,mid-high);
+    expect(Math.abs(high)).toBeLessThan(.2);
     expect(Math.abs(low-high+24.10)).toBeLessThan(.2);
     expect(Math.abs(mid-high+3.01)).toBeLessThan(.2);
     expect(saved.summary.rows.map((r:any)=>r.verified_sha256)).toEqual(disk.digests);
     expect(new Set(disk.digests).size).toBe(3);
+    // Remove the lower edge of the middle band for an isolated LP + (1 − LP) pair.
+    await edit("crossover_edit",{band_id:ids[1],side:"hp",remove:true,linked:false});
+    await hp({filter_type:"Custom",q:.707,order:4,linear_phase:true});
+    await hp({complementary:true});
+    const ideal = await call("response",{band_ids:ids.slice(1),curve:"target",frequencies_hz:[500,1000,8000]});
+    expect(ideal.reference).toContain("Coherent ideal sum");
+    expect(ideal.reference).not.toContain("corrected");
+    await edit("export_wav",{band_ids:ids.slice(1)});
+    const pair=disk.complex.slice(-2);
+    const sum=pair[0].map((v,i)=>Math.hypot(v.re+pair[1][i].re,v.im+pair[1][i].im));
+    console.log("LP + 1−H WAV amplitude",sum,disk.spectra.slice(-2));
+    expect(sum.every(x=>Math.abs(x-1)<.02)).toBe(true);
+    await hp({filter_type:"Bessel"});
+    await edit("settings_edit",{sample_rate:96000});
+    await edit("export_wav",{band_ids:[ids[2]]});
+    const [bl,bm,bh]=disk.spectra.at(-1)!;
+    console.log("Bessel WAV dB",bl,bm,bh);
+    expect(Math.abs(bl+13.41)).toBeLessThan(.2);
+    expect(Math.abs(bm+3.01)).toBeLessThan(.2);
+    expect(Math.abs(bh)).toBeLessThan(.2);
+    await edit("settings_edit",{sample_rate:48000});
     const geometry={side:"R",in_wall:true,datum:{row:0,floor_mm:1200},mic:mic_mm,
       drivers:[{band_id,x_mm:0,y_mm:0,z_mm:0,diameter_mm:32}]};
     const g=await call("speaker_preview",{geometry});
